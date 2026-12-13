@@ -1,0 +1,90 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-node
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-node
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceslices"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceclaims"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceclaims/status"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-node
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-node
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "amd-apu-dra-driver.fullname" . }}-node
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.controller.enabled }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-controller
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["deviceclasses", "resourceclaims", "resourceclaimtemplates"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-controller
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-controller
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "amd-apu-dra-driver.fullname" . }}-controller
+    namespace: {{ .Release.Namespace }}
+{{- end }}

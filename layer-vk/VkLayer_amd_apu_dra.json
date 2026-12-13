@@ -1,0 +1,22 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_AMD_APU_DRA",
+    "type": "GLOBAL",
+    "library_path": "/usr/local/lib/amd-apu-dra/libvk_amd_apu_dra.so",
+    "api_version": "1.4.304",
+    "implementation_version": "1",
+    "description": "AMD APU DRA unified-memory GTT quota and Vulkan queue priority layer",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
+      "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "vkGetDeviceProcAddr"
+    },
+    "enable_environment": {
+      "AMD_APU_DRA_VK_LAYER_ENABLE": "1"
+    },
+    "disable_environment": {
+      "AMD_APU_DRA_VK_LAYER_DISABLE": "1"
+    }
+  }
+}

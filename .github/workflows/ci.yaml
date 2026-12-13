@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Go vet and tests
+        run: |
+          go vet ./...
+          go test -v -race ./...
+
+  vulkan-layer-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan headers and compiler
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc libc6-dev libvulkan-dev make
+      - name: Build and unit-test libvk_amd_apu_dra.so
+        working-directory: layer-vk
+        run: |
+          make test
+          make tests/vk_gtt_stress
+
+  helm-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Lint and template Helm chart
+        run: |
+          helm lint charts/amd-apu-dra-driver
+          helm template amd-apu-dra-driver charts/amd-apu-dra-driver \
+            --set node.serviceMonitor.enabled=true \
+            --set controller.serviceMonitor.enabled=true \
+            --set mux.enabled=true >/dev/null
+
+  docker-build-check:
+    runs-on: ubuntu-latest
+    needs: [go-test, vulkan-layer-test, helm-lint]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          platforms: linux/amd64
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.stress
+          push: false
+          platforms: linux/amd64

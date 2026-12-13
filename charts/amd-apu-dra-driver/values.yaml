@@ -1,0 +1,105 @@
+driverName: apu.amd.com
+
+image:
+  repository: ghcr.io/janpuc/amd-apu-dra-driver
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+deviceClass:
+  create: true
+  name: apu.amd.com
+
+node:
+  cdiRoot: /run/cdi
+  registrarDir: /var/lib/kubelet/plugins_registry
+  pluginsDir: /var/lib/kubelet/plugins
+  metricsPort: 9101
+  enableVulkanLayer: true
+  enableBindingConditions: true
+  gttSafetyReserveMiB: 128
+  vramSystemReserveMiB: 32
+  hostRAMHeadroomMiB: 1024
+  criticalRAMMiB: 512
+  criticalPSISomeAvg10: 15.0
+  vcnSessions: 4
+  telemetryInterval: 2s
+  priorityClassName: system-node-critical
+  nodeSelector: {}
+  tolerations:
+    - operator: Exists
+  env:
+    GOGC: "25"
+    GOMEMLIMIT: 48MiB
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      memory: 96Mi
+  serviceMonitor:
+    enabled: false
+    interval: 15s
+    scrapeTimeout: 10s
+    labels: {}
+
+controller:
+  enabled: true
+  replicas: 1
+  httpPort: 8080
+  webhookPort: 9443
+  defaultGTTMiB: 256
+  criticalRAMMiB: 512
+  psiThreshold: 15.0
+  vcnGTTRatio: 0.85
+  leaseBudgetMiB: 1920
+  pollInterval: 5s
+  nodeSelector: {}
+  tolerations: []
+  env:
+    GOGC: "25"
+    GOMEMLIMIT: 48MiB
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      memory: 96Mi
+  webhook:
+    enabled: true
+    failurePolicy: Ignore
+    timeoutSeconds: 5
+    reinvocationPolicy: IfNeeded
+    excludedNamespaces:
+      - kube-system
+    certManager:
+      enabled: true
+      issuerName: ""
+      createSelfSignedIssuer: true
+      duration: 8760h
+      renewBefore: 720h
+    tlsSecretName: ""
+    caBundle: ""
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+
+mux:
+  enabled: false
+  replicas: 1
+  port: 8090
+  config:
+    backends: []
+  env:
+    GOGC: "25"
+    GOMEMLIMIT: 32MiB
+  resources:
+    requests:
+      cpu: 10m
+      memory: 16Mi
+    limits:
+      memory: 64Mi

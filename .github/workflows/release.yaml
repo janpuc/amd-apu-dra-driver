@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Go tests
+        run: |
+          go vet ./...
+          go test -race ./...
+      - name: Build and test Vulkan layer
+        working-directory: layer-vk
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc libc6-dev libvulkan-dev make
+          make test
+          make tests/vk_gtt_stress
+
+  publish:
+    needs: [test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push amd-apu-dra-driver multi-arch image
+        id: build_main
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/amd-apu-dra-driver:${{ steps.ver.outputs.tag }}
+            ghcr.io/${{ github.repository_owner }}/amd-apu-dra-driver:latest
+
+      - name: Build and push Vulkan GTT stress test image
+        id: build_stress
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.stress
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/amd-apu-dra-driver-stress:${{ steps.ver.outputs.tag }}
+            ghcr.io/${{ github.repository_owner }}/amd-apu-dra-driver-stress:latest
+
+      - uses: azure/setup-helm@v4
+
+      - name: Package and push OCI Helm chart
+        id: chart
+        env:
+          HELM_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$HELM_REGISTRY_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm package charts/amd-apu-dra-driver \
+            --version "${{ steps.ver.outputs.version }}" \
+            --app-version "${{ steps.ver.outputs.version }}"
+          PUSH_OUT=$(helm push "amd-apu-dra-driver-${{ steps.ver.outputs.version }}.tgz" "oci://ghcr.io/${{ github.repository_owner }}/charts" 2>&1)
+          echo "$PUSH_OUT"
+          CHART_DIGEST=$(echo "$PUSH_OUT" | awk '/Digest:/ {print $2}' | tail -n1)
+          echo "digest=${CHART_DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          VERSION="${{ steps.ver.outputs.version }}"
+          NOTES=$(cat <<EOF
+          Release ${TAG} of amd-apu-dra-driver.
+
+          ## Artifacts
+          - Container image: \`ghcr.io/${{ github.repository_owner }}/amd-apu-dra-driver:${TAG}@${{ steps.build_main.outputs.digest }}\`
+          - Stress test image: \`ghcr.io/${{ github.repository_owner }}/amd-apu-dra-driver-stress:${TAG}@${{ steps.build_stress.outputs.digest }}\`
+          - OCI Helm chart: \`oci://ghcr.io/${{ github.repository_owner }}/charts/amd-apu-dra-driver:${VERSION}\` (\`${{ steps.chart.outputs.digest }}\`)
+
+          ## Tested Hardware Scope
+          Built and tested exclusively on a 3-node AMD Ryzen 5 PRO 3400GE cluster (Picasso Vega iGPU \`0x1002:0x15d8\`, 11 compute units, VCN 1.0 media engine, 256 MiB VRAM, 2048 MiB GTT via \`amdgpu.gttsize=2048\`, 16 GB host RAM) running Talos Linux \`6.18.65-talos\` and Kubernetes \`1.37.3\`.
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" --title "$TAG" --notes "$NOTES"
+          fi

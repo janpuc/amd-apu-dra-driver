@@ -1,0 +1,20 @@
+apiVersion: v2
+name: amd-apu-dra-driver
+description: Unified-memory AMD APU Kubernetes DRA driver with consumable capacity, demand-coupled RAM accounting, Vulkan GTT quota layer, and on-demand HTTP mux
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/janpuc/amd-apu-dra-driver
+sources:
+  - https://github.com/janpuc/amd-apu-dra-driver
+keywords:
+  - kubernetes
+  - dra
+  - amd
+  - apu
+  - gpu
+  - vulkan
+  - vaapi
+maintainers:
+  - name: janpuc
+    url: https://github.com/janpuc

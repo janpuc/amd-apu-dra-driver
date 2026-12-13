@@ -1,0 +1,77 @@
+{{- if and .Values.controller.enabled .Values.controller.webhook.enabled }}
+{{- if and .Values.controller.webhook.certManager.enabled .Values.controller.webhook.certManager.createSelfSignedIssuer (not .Values.controller.webhook.certManager.issuerName) }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ include "amd-apu-dra-driver.webhookIssuerName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  selfSigned: {}
+---
+{{- end }}
+{{- if .Values.controller.webhook.certManager.enabled }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-webhook-cert
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+spec:
+  secretName: {{ include "amd-apu-dra-driver.webhookSecretName" . }}
+  duration: {{ .Values.controller.webhook.certManager.duration }}
+  renewBefore: {{ .Values.controller.webhook.certManager.renewBefore }}
+  dnsNames:
+    - {{ include "amd-apu-dra-driver.fullname" . }}-controller.{{ .Release.Namespace }}.svc
+    - {{ include "amd-apu-dra-driver.fullname" . }}-controller.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    name: {{ include "amd-apu-dra-driver.webhookIssuerName" . }}
+    kind: Issuer
+---
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-mutating-webhook
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+  {{- if .Values.controller.webhook.certManager.enabled }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ include "amd-apu-dra-driver.fullname" . }}-webhook-cert
+  {{- end }}
+webhooks:
+  - name: gtt-coupling.{{ .Values.driverName }}
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: {{ .Values.controller.webhook.failurePolicy }}
+    reinvocationPolicy: {{ .Values.controller.webhook.reinvocationPolicy }}
+    timeoutSeconds: {{ .Values.controller.webhook.timeoutSeconds }}
+    {{- with .Values.controller.webhook.excludedNamespaces }}
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            {{- toYaml . | nindent 12 }}
+    {{- end }}
+    clientConfig:
+      service:
+        name: {{ include "amd-apu-dra-driver.fullname" . }}-controller
+        namespace: {{ .Release.Namespace }}
+        path: /mutate-pods
+        port: 443
+      {{- if and (not .Values.controller.webhook.certManager.enabled) .Values.controller.webhook.caBundle }}
+      caBundle: {{ .Values.controller.webhook.caBundle | quote }}
+      {{- end }}
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced
+{{- end }}

@@ -1,0 +1,47 @@
+{{- if .Values.node.serviceMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-node
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: node
+    {{- with .Values.node.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "amd-apu-dra-driver.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: node
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.node.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.node.serviceMonitor.scrapeTimeout }}
+{{- end }}
+{{- if and .Values.controller.enabled .Values.controller.serviceMonitor.enabled }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: controller
+    {{- with .Values.controller.serviceMonitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "amd-apu-dra-driver.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: controller
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: {{ .Values.controller.serviceMonitor.interval }}
+      scrapeTimeout: {{ .Values.controller.serviceMonitor.scrapeTimeout }}
+{{- end }}

@@ -1,0 +1,7 @@
+/bin/
+/dist/
+*.tgz
+layer-vk/libvk_amd_apu_dra.so
+layer-vk/tests/layer_unit_test
+layer-vk/tests/vk_gtt_stress
+.DS_Store

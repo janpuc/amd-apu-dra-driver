@@ -1,0 +1,105 @@
+{{- if .Values.mux.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-mux
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mux
+data:
+  config.yaml: |
+    controllerURL: http://{{ include "amd-apu-dra-driver.fullname" . }}-controller.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.controller.httpPort }}
+    advertiseURL: http://{{ include "amd-apu-dra-driver.fullname" . }}-mux.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.mux.port }}
+    backends:
+      {{- toYaml .Values.mux.config.backends | nindent 6 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-mux
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mux
+spec:
+  replicas: {{ .Values.mux.replicas }}
+  selector:
+    matchLabels:
+      {{- include "amd-apu-dra-driver.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: mux
+  template:
+    metadata:
+      labels:
+        {{- include "amd-apu-dra-driver.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: mux
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mux
+          image: {{ include "amd-apu-dra-driver.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - /usr/local/bin/amd-apu-dra-mux
+          args:
+            - --listen-addr=:{{ .Values.mux.port }}
+            - --config=/etc/amd-apu-dra-mux/config.yaml
+          env:
+            {{- range $k, $v := .Values.mux.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.mux.port }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          {{- with .Values.mux.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/amd-apu-dra-mux
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "amd-apu-dra-driver.fullname" . }}-mux
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "amd-apu-dra-driver.fullname" . }}-mux
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "amd-apu-dra-driver.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mux
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "amd-apu-dra-driver.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: mux
+  ports:
+    - name: http
+      port: {{ .Values.mux.port }}
+      targetPort: http
+      protocol: TCP
+{{- end }}
