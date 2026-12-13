@@ -36,11 +36,11 @@ The controller also runs a priority arbiter (`realtime` > `interactive` > `batch
 
 ## 4. Vulkan Implicit Layer (`layer-vk`)
 
-`libvk_amd_apu_dra.so` is a C11 Vulkan implicit layer implementing loader interface v2:
+`libvk_amd_apu_dra.so` implements Vulkan loader interface v2. Its exported entrypoints are prefixed (`amd_apu_dra_GetInstanceProcAddr`, `amd_apu_dra_GetDeviceProcAddr`) and linked with `-fvisibility=hidden -Wl,-Bsymbolic` so applications linked directly against `-lvulkan` do not hit ELF symbol interposition loops.
 
 - Intercepts `vkGetPhysicalDeviceMemoryProperties` and `vkGetPhysicalDeviceMemoryProperties2` (including `VK_EXT_memory_budget`) to cap reported memory heap sizes and budgets to `AMD_APU_DRA_GTT_LIMIT_BYTES`.
 - Intercepts `vkCreateDevice` to clamp per-queue float priorities and `VK_KHR_global_priority` based on `AMD_APU_DRA_QUEUE_PRIORITY` (`low` -> `0.25`/`LOW`, `normal` -> `0.75`/`MEDIUM`, `high` -> `1.0`/`HIGH`).
-- Intercepts `vkAllocateMemory` and `vkFreeMemory` to track total per-device Vulkan memory allocations and return `VK_ERROR_OUT_OF_DEVICE_MEMORY` before a misbehaving pod can exhaust shared GTT and trigger `ErrorDeviceLost` in co-tenants.
+- Intercepts `vkAllocateMemory` and `vkFreeMemory` to track total per-device Vulkan memory allocations (covering both `DEVICE_LOCAL` allocations that spill into GTT on unified-memory APUs and explicit GTT allocations) and returns `VK_ERROR_OUT_OF_DEVICE_MEMORY` before a pod can exceed its slice.
 
 ## 5. On-Demand Lease Proxy (`amd-apu-dra-mux`)
 
@@ -48,6 +48,6 @@ The controller also runs a priority arbiter (`realtime` > `interactive` > `batch
 
 ## 6. Per-Pod `fdinfo` Telemetry and Future `dmem` Cgroup Backend
 
-`amd-apu-dra-node` walks `/sys/fs/cgroup/kubepods` to map pod UIDs to PIDs and parses `/proc/<pid>/fdinfo/*` for `drm-driver: amdgpu`. Duplicate file descriptors sharing the same `(drm-pdev, drm-client-id)` are deduplicated before summing `drm-resident-gtt`, `drm-resident-vram`, `drm-engine-compute`, and `drm-engine-dec`/`drm-engine-enc`.
+`amd-apu-dra-node` walks `/sys/fs/cgroup/kubepods` restricted to pods holding a `ResourceClaim` on the node, filters `/proc/<pid>/fd/*` symlinks to `/dev/dri/*` descriptors, and parses matching `/proc/<pid>/fdinfo/*` files for `drm-driver: amdgpu`. Duplicate file descriptors sharing the same `(drm-pdev, drm-client-id)` are deduplicated before summing `drm-resident-gtt`, `drm-resident-vram`, `drm-engine-compute`, and `drm-engine-dec`/`drm-engine-enc`.
 
-On startup, `amd-apu-dra-node` checks `/sys/fs/cgroup/cgroup.controllers` for `dmem`. When running on a kernel compiled with `CONFIG_CGROUP_DMEM=y`, it automatically writes `drm/<card> gtt=<bytes>` and `vram=<bytes>` limits into the pod's `dmem.max`. On stock kernels without `CONFIG_CGROUP_DMEM`, it skips cgroup writes cleanly and reports `amd_apu_dra_node_dmem_cgroup_available 0`.
+On startup, `amd-apu-dra-node` checks `/sys/fs/cgroup/cgroup.controllers` for `dmem`. When running on a kernel compiled with `CONFIG_CGROUP_DMEM=y`, it writes `drm/<card> gtt=<bytes>` and `vram=<bytes>` limits into the pod's `dmem.max`. On stock kernels without `CONFIG_CGROUP_DMEM`, it skips cgroup writes and reports `amd_apu_dra_node_dmem_cgroup_available 0`.
