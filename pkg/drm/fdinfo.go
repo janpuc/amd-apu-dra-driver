@@ -25,6 +25,9 @@ type PodUsage struct {
 type FDInfoOptions struct {
 	ProcDir   string
 	CgroupDir string
+	// AllowedPodUIDs restricts scanning to the given lowercase pod UIDs when non-nil.
+	// Passing an empty non-nil map skips all /proc scanning on nodes with no GPU pods.
+	AllowedPodUIDs map[string]struct{}
 }
 
 func (o FDInfoOptions) withDefaults() FDInfoOptions {
@@ -69,17 +72,44 @@ func ExtractPodUID(cgroupPath string) (string, bool) {
 func CollectPodUsage(opts FDInfoOptions) (map[string]PodUsage, error) {
 	opts = opts.withDefaults()
 
-	podPIDs, err := discoverPodPIDsFromCgroups(opts.CgroupDir)
+	if opts.AllowedPodUIDs != nil && len(opts.AllowedPodUIDs) == 0 {
+		return map[string]PodUsage{}, nil
+	}
+
+	podPIDs, err := discoverPodPIDsFromCgroups(opts.CgroupDir, opts.AllowedPodUIDs)
 	if err != nil || len(podPIDs) == 0 {
-		// Fallback to scanning /proc/<pid>/cgroup when kubepods hierarchy is non-standard.
-		podPIDs = discoverPodPIDsFromProc(opts.ProcDir)
+		// Fallback to scanning /proc/<pid>/cgroup only when kubepods hierarchy is unavailable.
+		if err != nil {
+			podPIDs = discoverPodPIDsFromProc(opts.ProcDir, opts.AllowedPodUIDs)
+		}
 	}
 
 	result := make(map[string]PodUsage)
 	for podUID, pids := range podPIDs {
 		seenClients := make(map[drmClientKey]drmClientSample)
 		for _, pid := range pids {
+			fdDir := filepath.Join(opts.ProcDir, pid, "fd")
 			fdinfoDir := filepath.Join(opts.ProcDir, pid, "fdinfo")
+
+			// Fast path on live Linux /proc: inspect /proc/<pid>/fd symlinks first so we only
+			// open fdinfo for /dev/dri/* descriptors instead of sockets and regular files.
+			if fdEntries, fdErr := os.ReadDir(fdDir); fdErr == nil {
+				for _, entry := range fdEntries {
+					target, err := os.Readlink(filepath.Join(fdDir, entry.Name()))
+					if err != nil || !strings.HasPrefix(target, "/dev/dri/") {
+						continue
+					}
+					key, sample, ok := ParseFDInfoFile(filepath.Join(fdinfoDir, entry.Name()))
+					if !ok {
+						continue
+					}
+					if _, exists := seenClients[key]; !exists {
+						seenClients[key] = sample
+					}
+				}
+				continue
+			}
+
 			entries, err := os.ReadDir(fdinfoDir)
 			if err != nil {
 				continue
@@ -116,7 +146,7 @@ func CollectPodUsage(opts FDInfoOptions) (map[string]PodUsage, error) {
 	return result, nil
 }
 
-func discoverPodPIDsFromCgroups(cgroupRoot string) (map[string][]string, error) {
+func discoverPodPIDsFromCgroups(cgroupRoot string, allowed map[string]struct{}) (map[string][]string, error) {
 	kubepodsDir := filepath.Join(cgroupRoot, "kubepods")
 	if _, err := os.Stat(kubepodsDir); err != nil {
 		// Check systemd slice path kubepods.slice
@@ -132,12 +162,27 @@ func discoverPodPIDsFromCgroups(cgroupRoot string) (map[string][]string, error) 
 		if walkErr != nil {
 			return nil
 		}
-		if d.IsDir() || d.Name() != "cgroup.procs" {
+		if d.IsDir() {
+			if allowed != nil {
+				if podUID, ok := ExtractPodUID(d.Name()); ok {
+					if _, keep := allowed[podUID]; !keep {
+						return filepath.SkipDir
+					}
+				}
+			}
+			return nil
+		}
+		if d.Name() != "cgroup.procs" {
 			return nil
 		}
 		podUID, ok := ExtractPodUID(path)
 		if !ok {
 			return nil
+		}
+		if allowed != nil {
+			if _, keep := allowed[podUID]; !keep {
+				return nil
+			}
 		}
 		f, err := os.Open(path)
 		if err != nil {
@@ -156,7 +201,7 @@ func discoverPodPIDsFromCgroups(cgroupRoot string) (map[string][]string, error) 
 	return podPIDs, err
 }
 
-func discoverPodPIDsFromProc(procDir string) map[string][]string {
+func discoverPodPIDsFromProc(procDir string, allowed map[string]struct{}) map[string][]string {
 	podPIDs := make(map[string][]string)
 	entries, err := os.ReadDir(procDir)
 	if err != nil {
@@ -175,6 +220,11 @@ func discoverPodPIDsFromProc(procDir string) map[string][]string {
 			continue
 		}
 		if podUID, ok := ExtractPodUID(string(raw)); ok {
+			if allowed != nil {
+				if _, keep := allowed[podUID]; !keep {
+					continue
+				}
+			}
 			podPIDs[podUID] = append(podPIDs[podUID], name)
 		}
 	}

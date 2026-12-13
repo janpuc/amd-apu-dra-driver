@@ -160,25 +160,14 @@ func (p *nodePlugin) collectOnce(ctx context.Context) {
 		p.metrics.nodePSIFullAvg10.Set(mem.PSIFullAvg10)
 	}
 
-	usageMap, err := drm.CollectPodUsage(drm.FDInfoOptions{})
-	if err != nil {
-		p.logger.Warn("fdinfo collection error", "err", err)
-		usageMap = map[string]drm.PodUsage{}
-	}
-
-	p.mu.Lock()
-	for i := range p.devices {
-		_ = drm.RefreshUsage(&p.devices[i], drm.DiscoverOptions{})
-		p.devicesByName[p.devices[i].Name] = p.devices[i]
-	}
-	devs := append([]drm.Device(nil), p.devices...)
+	p.mu.RLock()
 	podStore := p.podStore
 	claimStore := p.claimStore
-	p.lastPodUsage = usageMap
-	p.mu.Unlock()
+	p.mu.RUnlock()
 
 	// Build pod UID -> claim metadata index from active node claims.
 	claimByPodUID := make(map[string]claimMetaForPod)
+	gpuPodUIDs := make(map[string]struct{})
 	if claimStore != nil {
 		for _, obj := range claimStore.List() {
 			claim, ok := obj.(*resourcev1.ResourceClaim)
@@ -203,7 +192,9 @@ func (p *nodePlugin) collectOnce(ctx context.Context) {
 			}
 			for _, ref := range claim.Status.ReservedFor {
 				if ref.Resource == "pods" {
-					claimByPodUID[strings.ToLower(string(ref.UID))] = claimMetaForPod{
+					uid := strings.ToLower(string(ref.UID))
+					gpuPodUIDs[uid] = struct{}{}
+					claimByPodUID[uid] = claimMetaForPod{
 						claimName: claim.Name,
 						gttLimit:  gttLim,
 						vramLimit: vramLim,
@@ -214,7 +205,7 @@ func (p *nodePlugin) collectOnce(ctx context.Context) {
 		}
 	}
 
-	// Build pod UID -> Pod index.
+	// Build pod UID -> Pod index and include any pod on this node declaring a ResourceClaim.
 	podsByUID := make(map[string]*corev1.Pod)
 	if podStore != nil {
 		for _, obj := range podStore.List() {
@@ -222,9 +213,30 @@ func (p *nodePlugin) collectOnce(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			podsByUID[strings.ToLower(string(pod.UID))] = pod
+			uid := strings.ToLower(string(pod.UID))
+			podsByUID[uid] = pod
+			if len(pod.Spec.ResourceClaims) > 0 {
+				gpuPodUIDs[uid] = struct{}{}
+			}
 		}
 	}
+
+	usageMap, err := drm.CollectPodUsage(drm.FDInfoOptions{
+		AllowedPodUIDs: gpuPodUIDs,
+	})
+	if err != nil {
+		p.logger.Warn("fdinfo collection error", "err", err)
+		usageMap = map[string]drm.PodUsage{}
+	}
+
+	p.mu.Lock()
+	for i := range p.devices {
+		_ = drm.RefreshUsage(&p.devices[i], drm.DiscoverOptions{})
+		p.devicesByName[p.devices[i].Name] = p.devices[i]
+	}
+	devs := append([]drm.Device(nil), p.devices...)
+	p.lastPodUsage = usageMap
+	p.mu.Unlock()
 
 	// Reset pod gauge vectors so terminated pods do not linger in Prometheus.
 	p.metrics.podGTTBytes.Reset()

@@ -25,7 +25,7 @@ node:
   criticalRAMMiB: 512
   criticalPSISomeAvg10: 15.0
   vcnSessions: 4
-  telemetryInterval: 2s
+  telemetryInterval: 5s
   priorityClassName: system-node-critical
   nodeSelector: {}
   tolerations:
