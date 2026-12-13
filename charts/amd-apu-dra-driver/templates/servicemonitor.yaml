@@ -18,6 +18,7 @@ spec:
   endpoints:
     - port: metrics
       path: /metrics
+      honorLabels: true
       interval: {{ .Values.node.serviceMonitor.interval }}
       scrapeTimeout: {{ .Values.node.serviceMonitor.scrapeTimeout }}
 {{- end }}

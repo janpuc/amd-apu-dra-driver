@@ -303,9 +303,13 @@ func (m *podMutator) buildPodPatch(ctx context.Context, namespace string, pod *c
 	if err != nil {
 		return nil, false, err
 	}
+	podLabel := pod.Name
+	if podLabel == "" {
+		podLabel = pod.GenerateName
+	}
 	m.logger.Info("coupled DRA gttMemory into pod scheduling memory request",
 		"namespace", namespace,
-		"pod", pod.Name,
+		"pod", podLabel,
 		"originalMiB", origTotalMem/dra.MiB,
 		"gttMiB", totalPodGTT/dra.MiB,
 		"effectiveMiB", effTotalMem/dra.MiB,
