@@ -5,7 +5,7 @@ LDFLAGS ?= -lpthread
 all: libvk_amd_apu_dra.so
 
 libvk_amd_apu_dra.so: vk_amd_apu_dra.c
-	$(CC) $(CFLAGS) -shared -fPIC -fvisibility=default -o $@ $< $(LDFLAGS)
+	$(CC) $(CFLAGS) -shared -fPIC -fvisibility=hidden -Wl,-Bsymbolic -o $@ $< $(LDFLAGS)
 
 tests/layer_unit_test: tests/layer_unit_test.c libvk_amd_apu_dra.so
 	$(CC) $(CFLAGS) -o $@ tests/layer_unit_test.c -ldl

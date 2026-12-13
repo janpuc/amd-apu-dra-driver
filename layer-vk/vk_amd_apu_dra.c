@@ -569,12 +569,19 @@ static VKAPI_ATTR void VKAPI_CALL dra_FreeMemory(
     }
 }
 
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char *pName) {
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL amd_apu_dra_GetDeviceProcAddr_impl(VkDevice device, const char *pName);
+
+__attribute__((visibility("default")))
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL amd_apu_dra_GetDeviceProcAddr(VkDevice device, const char *pName) {
+    return amd_apu_dra_GetDeviceProcAddr_impl(device, pName);
+}
+
+static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL amd_apu_dra_GetDeviceProcAddr_impl(VkDevice device, const char *pName) {
     if (!pName) {
         return NULL;
     }
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
-        return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+        return (PFN_vkVoidFunction)amd_apu_dra_GetDeviceProcAddr;
     }
     if (strcmp(pName, "vkDestroyDevice") == 0) {
         return (PFN_vkVoidFunction)dra_DestroyDevice;
@@ -603,12 +610,13 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, co
     return NULL;
 }
 
-VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char *pName) {
+__attribute__((visibility("default")))
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL amd_apu_dra_GetInstanceProcAddr(VkInstance instance, const char *pName) {
     if (!pName) {
         return NULL;
     }
     if (strcmp(pName, "vkGetInstanceProcAddr") == 0) {
-        return (PFN_vkVoidFunction)vkGetInstanceProcAddr;
+        return (PFN_vkVoidFunction)amd_apu_dra_GetInstanceProcAddr;
     }
     if (strcmp(pName, "vkCreateInstance") == 0) {
         return (PFN_vkVoidFunction)dra_CreateInstance;
@@ -627,7 +635,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
         return (PFN_vkVoidFunction)dra_CreateDevice;
     }
     if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
-        return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
+        return (PFN_vkVoidFunction)amd_apu_dra_GetDeviceProcAddr;
     }
     if (strcmp(pName, "vkDestroyDevice") == 0) {
         return (PFN_vkVoidFunction)dra_DestroyDevice;
@@ -656,14 +664,15 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
     return NULL;
 }
 
+__attribute__((visibility("default")))
 VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface *pVersionStruct) {
     if (!pVersionStruct || pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (pVersionStruct->loaderLayerInterfaceVersion >= 2) {
         pVersionStruct->loaderLayerInterfaceVersion = 2;
-        pVersionStruct->pfnGetInstanceProcAddr = vkGetInstanceProcAddr;
-        pVersionStruct->pfnGetDeviceProcAddr = vkGetDeviceProcAddr;
+        pVersionStruct->pfnGetInstanceProcAddr = amd_apu_dra_GetInstanceProcAddr;
+        pVersionStruct->pfnGetDeviceProcAddr = amd_apu_dra_GetDeviceProcAddr;
         pVersionStruct->pfnGetPhysicalDeviceProcAddr = NULL;
     }
     return VK_SUCCESS;

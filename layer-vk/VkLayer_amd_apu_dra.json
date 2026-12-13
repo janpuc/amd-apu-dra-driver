@@ -9,8 +9,8 @@
     "description": "AMD APU DRA unified-memory GTT quota and Vulkan queue priority layer",
     "functions": {
       "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
-      "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",
-      "vkGetDeviceProcAddr": "vkGetDeviceProcAddr"
+      "vkGetInstanceProcAddr": "amd_apu_dra_GetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "amd_apu_dra_GetDeviceProcAddr"
     },
     "enable_environment": {
       "AMD_APU_DRA_VK_LAYER_ENABLE": "1"

@@ -10,6 +10,8 @@
  * 2. Returns VK_ERROR_OUT_OF_DEVICE_MEMORY before exceeding the pod's DRA GTT slice.
  */
 int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     const char *limit_env = getenv("AMD_APU_DRA_GTT_LIMIT_BYTES");
     uint64_t limit_bytes = limit_env ? strtoull(limit_env, NULL, 10) : 0;
     printf("vk_gtt_stress: AMD_APU_DRA_GTT_LIMIT_BYTES=%llu (%llu MiB)\n",
