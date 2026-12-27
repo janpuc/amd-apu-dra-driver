@@ -26,6 +26,7 @@ type nodeMetrics struct {
 	nodePSISomeAvg10   prometheus.Gauge
 	nodePSIFullAvg10   prometheus.Gauge
 	nodePressureTaint  *prometheus.GaugeVec
+	nodeDPMHigh        *prometheus.GaugeVec
 	dmemAvailable      prometheus.Gauge
 
 	podGTTBytes        *prometheus.GaugeVec
@@ -78,6 +79,10 @@ func newNodeMetrics(reg prometheus.Registerer, nodeName string) *nodeMetrics {
 			Name: "amd_apu_dra_node_memory_pressure_taint",
 			Help: "1 when the device currently carries a memory-pressure NoSchedule taint.",
 		}, []string{"node", "device"}),
+		nodeDPMHigh: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "amd_apu_dra_node_dpm_high",
+			Help: "1 when the DPM power governor is holding the APU in high performance mode.",
+		}, []string{"node", "device", "card"}),
 		dmemAvailable: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name:        "amd_apu_dra_node_dmem_cgroup_available",
 			Help:        "1 when the host kernel exposes the cgroup v2 dmem controller.",
@@ -119,6 +124,7 @@ func newNodeMetrics(reg prometheus.Registerer, nodeName string) *nodeMetrics {
 		m.nodePSISomeAvg10,
 		m.nodePSIFullAvg10,
 		m.nodePressureTaint,
+		m.nodeDPMHigh,
 		m.dmemAvailable,
 		m.podGTTBytes,
 		m.podVRAMBytes,
@@ -256,10 +262,13 @@ func (p *nodePlugin) collectOnce(ctx context.Context) {
 	}
 
 	var podEntries []podStatusEntry
+	var totalComputeSec, totalVCNSec float64
 	for uid := range seenPods {
 		pod := podsByUID[uid]
 		cm, hasClaim := claimByPodUID[uid]
 		u := usageMap[uid]
+		totalComputeSec += u.ComputeSeconds
+		totalVCNSec += u.VCNSeconds
 
 		ns := "unknown"
 		podName := uid
@@ -318,6 +327,20 @@ func (p *nodePlugin) collectOnce(ctx context.Context) {
 		})
 	}
 
+	if p.powerGov != nil {
+		lvl, changed, govErr := p.powerGov.Observe(time.Now(), totalComputeSec, totalVCNSec)
+		if govErr != nil {
+			p.logger.Warn("DPM power governor disabled after sysfs write error", "err", govErr)
+		} else if changed {
+			p.logger.Info("switched amdgpu DPM performance level", "node", p.cfg.NodeName, "level", lvl)
+		}
+	}
+
+	dpmHighVal := 0.0
+	if p.powerGov != nil && p.powerGov.IsHigh() {
+		dpmHighVal = 1.0
+	}
+
 	var devEntries []deviceStatusEntry
 	for _, d := range devs {
 		capInfo := dra.ComputeCapacity(d, mem, p.policy)
@@ -328,6 +351,7 @@ func (p *nodePlugin) collectOnce(ctx context.Context) {
 		p.metrics.nodeGTTAdvertised.WithLabelValues(p.cfg.NodeName, d.Name, d.CardName).Set(float64(capInfo.AdvertisedGTTBytes))
 		p.metrics.nodeVRAMTotal.WithLabelValues(p.cfg.NodeName, d.Name, d.CardName).Set(float64(d.VRAMTotal))
 		p.metrics.nodeVRAMUsed.WithLabelValues(p.cfg.NodeName, d.Name, d.CardName).Set(float64(d.VRAMUsed))
+		p.metrics.nodeDPMHigh.WithLabelValues(p.cfg.NodeName, d.Name, d.CardName).Set(dpmHighVal)
 		if capInfo.MemoryPressureTaint {
 			p.metrics.nodePressureTaint.WithLabelValues(p.cfg.NodeName, d.Name).Set(1)
 		} else {

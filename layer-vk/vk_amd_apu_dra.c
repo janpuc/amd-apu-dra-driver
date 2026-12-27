@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -23,6 +24,10 @@ typedef struct {
     PFN_vkGetPhysicalDeviceMemoryProperties2 get_mem_props2;
     PFN_vkGetPhysicalDeviceMemoryProperties2 get_mem_props2_khr;
     PFN_vkCreateDevice create_device;
+
+    uint64_t gtt_limit_bytes;
+    float queue_priority_cap;
+    VkQueueGlobalPriorityKHR global_priority_cap;
 } instance_entry_t;
 
 typedef struct alloc_node {
@@ -39,14 +44,17 @@ typedef struct {
     PFN_vkAllocateMemory allocate_memory;
     PFN_vkFreeMemory free_memory;
 
-    uint64_t allocated_bytes;
+    uint64_t gtt_limit_bytes;
+    _Atomic uint64_t allocated_bytes;
+    pthread_mutex_t alloc_lock;
+    bool alloc_lock_init;
     alloc_node_t *buckets[ALLOC_TABLE_BUCKETS];
 } device_entry_t;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static instance_entry_t g_instances[MAX_INSTANCES];
 static device_entry_t g_devices[MAX_DEVICES];
-static uint64_t g_total_allocated_bytes = 0;
+static _Atomic uint64_t g_total_allocated_bytes = 0;
 
 static uint64_t read_env_u64(const char *name) {
     const char *v = getenv(name);
@@ -61,11 +69,11 @@ static uint64_t read_env_u64(const char *name) {
     return (uint64_t)parsed;
 }
 
-static uint64_t get_gtt_limit_bytes(void) {
+static uint64_t read_gtt_limit_bytes(void) {
     return read_env_u64("AMD_APU_DRA_GTT_LIMIT_BYTES");
 }
 
-static float get_queue_priority_cap(void) {
+static float read_queue_priority_cap(void) {
     const char *p = getenv("AMD_APU_DRA_QUEUE_PRIORITY");
     if (!p || !*p) {
         return 1.0f;
@@ -79,7 +87,7 @@ static float get_queue_priority_cap(void) {
     return 1.0f;
 }
 
-static VkQueueGlobalPriorityKHR get_global_priority_cap(void) {
+static VkQueueGlobalPriorityKHR read_global_priority_cap(void) {
     const char *p = getenv("AMD_APU_DRA_QUEUE_PRIORITY");
     if (!p || !*p) {
         return VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
@@ -147,13 +155,47 @@ static device_entry_t *alloc_device_locked(void *key) {
         if (g_devices[i].key == NULL) {
             memset(&g_devices[i], 0, sizeof(g_devices[i]));
             g_devices[i].key = key;
+            pthread_mutex_init(&g_devices[i].alloc_lock, NULL);
+            g_devices[i].alloc_lock_init = true;
+            atomic_store_explicit(&g_devices[i].allocated_bytes, 0, memory_order_relaxed);
             return &g_devices[i];
         }
     }
     return NULL;
 }
 
-static void free_device_alloc_table_locked(device_entry_t *dev) {
+static bool atomic_try_reserve(uint64_t req_size, uint64_t gtt_limit, uint64_t *observed_cur) {
+    uint64_t cur = atomic_load_explicit(&g_total_allocated_bytes, memory_order_relaxed);
+    for (;;) {
+        if (gtt_limit > 0 && (req_size > gtt_limit || cur > gtt_limit - req_size)) {
+            if (observed_cur) {
+                *observed_cur = cur;
+            }
+            return false;
+        }
+        uint64_t next = cur + req_size;
+        if (atomic_compare_exchange_weak_explicit(
+                &g_total_allocated_bytes, &cur, next, memory_order_acq_rel, memory_order_relaxed)) {
+            return true;
+        }
+    }
+}
+
+static void atomic_release_bytes(_Atomic uint64_t *counter, uint64_t amount) {
+    uint64_t cur = atomic_load_explicit(counter, memory_order_relaxed);
+    for (;;) {
+        uint64_t next = cur >= amount ? (cur - amount) : 0;
+        if (atomic_compare_exchange_weak_explicit(
+                counter, &cur, next, memory_order_acq_rel, memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+static void free_device_alloc_table(device_entry_t *dev) {
+    if (dev->alloc_lock_init) {
+        pthread_mutex_lock(&dev->alloc_lock);
+    }
     for (size_t i = 0; i < ALLOC_TABLE_BUCKETS; i++) {
         alloc_node_t *cur = dev->buckets[i];
         while (cur) {
@@ -163,12 +205,13 @@ static void free_device_alloc_table_locked(device_entry_t *dev) {
         }
         dev->buckets[i] = NULL;
     }
-    if (g_total_allocated_bytes >= dev->allocated_bytes) {
-        g_total_allocated_bytes -= dev->allocated_bytes;
-    } else {
-        g_total_allocated_bytes = 0;
+    uint64_t dev_alloc = atomic_exchange_explicit(&dev->allocated_bytes, 0, memory_order_acq_rel);
+    atomic_release_bytes(&g_total_allocated_bytes, dev_alloc);
+    if (dev->alloc_lock_init) {
+        pthread_mutex_unlock(&dev->alloc_lock);
+        pthread_mutex_destroy(&dev->alloc_lock);
+        dev->alloc_lock_init = false;
     }
-    dev->allocated_bytes = 0;
 }
 
 static VkLayerInstanceCreateInfo *find_instance_chain_info(const VkInstanceCreateInfo *pCreateInfo) {
@@ -254,6 +297,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateInstance(
         return res;
     }
 
+    uint64_t gtt_limit = read_gtt_limit_bytes();
+    float queue_cap = read_queue_priority_cap();
+    VkQueueGlobalPriorityKHR global_cap = read_global_priority_cap();
+
     pthread_mutex_lock(&g_lock);
     instance_entry_t *entry = alloc_instance_locked(dispatch_key(*pInstance));
     if (entry) {
@@ -264,14 +311,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateInstance(
         entry->get_mem_props2 = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties2");
         entry->get_mem_props2_khr = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties2KHR");
         entry->create_device = (PFN_vkCreateDevice)next_gipa(*pInstance, "vkCreateDevice");
+        entry->gtt_limit_bytes = gtt_limit;
+        entry->queue_priority_cap = queue_cap;
+        entry->global_priority_cap = global_cap;
     }
     pthread_mutex_unlock(&g_lock);
 
-    uint64_t gtt_limit = get_gtt_limit_bytes();
     if (gtt_limit > 0) {
         fprintf(stderr, "[amd-apu-dra-vk] active: gtt_limit=%llu MiB queue_cap=%.2f\n",
                 (unsigned long long)(gtt_limit / (1024ULL * 1024ULL)),
-                get_queue_priority_cap());
+                queue_cap);
     }
     return VK_SUCCESS;
 }
@@ -302,17 +351,19 @@ static VKAPI_ATTR void VKAPI_CALL dra_GetPhysicalDeviceMemoryProperties(
     VkPhysicalDeviceMemoryProperties *pMemoryProperties
 ) {
     PFN_vkGetPhysicalDeviceMemoryProperties next_fn = NULL;
+    uint64_t gtt_limit = 0;
     pthread_mutex_lock(&g_lock);
     instance_entry_t *entry = find_instance_locked(dispatch_key(physicalDevice));
     if (entry) {
         next_fn = entry->get_mem_props;
+        gtt_limit = entry->gtt_limit_bytes;
     }
     pthread_mutex_unlock(&g_lock);
 
     if (next_fn) {
         next_fn(physicalDevice, pMemoryProperties);
     }
-    clamp_memory_properties(pMemoryProperties, get_gtt_limit_bytes());
+    clamp_memory_properties(pMemoryProperties, gtt_limit);
 }
 
 static VKAPI_ATTR void VKAPI_CALL dra_GetPhysicalDeviceMemoryProperties2(
@@ -320,20 +371,20 @@ static VKAPI_ATTR void VKAPI_CALL dra_GetPhysicalDeviceMemoryProperties2(
     VkPhysicalDeviceMemoryProperties2 *pMemoryProperties
 ) {
     PFN_vkGetPhysicalDeviceMemoryProperties2 next_fn = NULL;
-    uint64_t allocated = 0;
+    uint64_t gtt_limit = 0;
     pthread_mutex_lock(&g_lock);
     instance_entry_t *entry = find_instance_locked(dispatch_key(physicalDevice));
     if (entry) {
         next_fn = entry->get_mem_props2 ? entry->get_mem_props2 : entry->get_mem_props2_khr;
+        gtt_limit = entry->gtt_limit_bytes;
     }
-    allocated = g_total_allocated_bytes;
     pthread_mutex_unlock(&g_lock);
 
+    uint64_t allocated = atomic_load_explicit(&g_total_allocated_bytes, memory_order_relaxed);
     if (next_fn) {
         next_fn(physicalDevice, pMemoryProperties);
     }
     if (pMemoryProperties) {
-        uint64_t gtt_limit = get_gtt_limit_bytes();
         clamp_memory_properties(&pMemoryProperties->memoryProperties, gtt_limit);
         clamp_memory_budget_chain(pMemoryProperties->pNext, gtt_limit, allocated);
     }
@@ -355,13 +406,28 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateDevice(
     chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
 
     PFN_vkCreateDevice next_create = (PFN_vkCreateDevice)next_gipa(VK_NULL_HANDLE, "vkCreateDevice");
-    if (!next_create) {
-        pthread_mutex_lock(&g_lock);
-        instance_entry_t *inst = find_instance_locked(dispatch_key(physicalDevice));
-        if (inst) {
+    uint64_t gtt_limit = 0;
+    float prio_cap = 1.0f;
+    VkQueueGlobalPriorityKHR global_cap = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
+    bool have_inst_cfg = false;
+
+    pthread_mutex_lock(&g_lock);
+    instance_entry_t *inst = find_instance_locked(dispatch_key(physicalDevice));
+    if (inst) {
+        if (!next_create) {
             next_create = inst->create_device;
         }
-        pthread_mutex_unlock(&g_lock);
+        gtt_limit = inst->gtt_limit_bytes;
+        prio_cap = inst->queue_priority_cap;
+        global_cap = inst->global_priority_cap;
+        have_inst_cfg = true;
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (!have_inst_cfg) {
+        gtt_limit = read_gtt_limit_bytes();
+        prio_cap = read_queue_priority_cap();
+        global_cap = read_global_priority_cap();
     }
     if (!next_create) {
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -371,8 +437,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateDevice(
     VkDeviceCreateInfo mod_ci = *pCreateInfo;
     VkDeviceQueueCreateInfo *mod_queues = NULL;
     float **mod_prios = NULL;
-    float prio_cap = get_queue_priority_cap();
-    VkQueueGlobalPriorityKHR global_cap = get_global_priority_cap();
 
     if (pCreateInfo->queueCreateInfoCount > 0 && pCreateInfo->pQueueCreateInfos != NULL) {
         mod_queues = (VkDeviceQueueCreateInfo *)calloc(pCreateInfo->queueCreateInfoCount, sizeof(VkDeviceQueueCreateInfo));
@@ -433,6 +497,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateDevice(
         dev->destroy_device = (PFN_vkDestroyDevice)next_gdpa(*pDevice, "vkDestroyDevice");
         dev->allocate_memory = (PFN_vkAllocateMemory)next_gdpa(*pDevice, "vkAllocateMemory");
         dev->free_memory = (PFN_vkFreeMemory)next_gdpa(*pDevice, "vkFreeMemory");
+        dev->gtt_limit_bytes = gtt_limit;
     }
     pthread_mutex_unlock(&g_lock);
 
@@ -451,7 +516,7 @@ static VKAPI_ATTR void VKAPI_CALL dra_DestroyDevice(
     device_entry_t *dev = find_device_locked(dispatch_key(device));
     if (dev) {
         next_destroy = dev->destroy_device;
-        free_device_alloc_table_locked(dev);
+        free_device_alloc_table(dev);
         memset(dev, 0, sizeof(*dev));
     }
     pthread_mutex_unlock(&g_lock);
@@ -471,9 +536,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    uint64_t gtt_limit = get_gtt_limit_bytes();
     uint64_t req_size = (uint64_t)pAllocateInfo->allocationSize;
     PFN_vkAllocateMemory next_alloc = NULL;
+    uint64_t gtt_limit = 0;
 
     pthread_mutex_lock(&g_lock);
     device_entry_t *dev = find_device_locked(dispatch_key(device));
@@ -482,10 +547,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     next_alloc = dev->allocate_memory;
+    gtt_limit = dev->gtt_limit_bytes;
+    pthread_mutex_unlock(&g_lock);
 
-    if (gtt_limit > 0 && (g_total_allocated_bytes + req_size > gtt_limit || req_size > gtt_limit)) {
-        uint64_t cur = g_total_allocated_bytes;
-        pthread_mutex_unlock(&g_lock);
+    // Lock-free atomic quota reservation before calling downstream ICD.
+    uint64_t cur = 0;
+    if (!atomic_try_reserve(req_size, gtt_limit, &cur)) {
         fprintf(stderr,
                 "[amd-apu-dra-vk] GTT quota exceeded: requested=%llu B allocated=%llu B limit=%llu B\n",
                 (unsigned long long)req_size,
@@ -493,37 +560,25 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
                 (unsigned long long)gtt_limit);
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-
-    // Reserve eagerly before calling downstream to close concurrent races.
-    dev->allocated_bytes += req_size;
-    g_total_allocated_bytes += req_size;
-    pthread_mutex_unlock(&g_lock);
+    atomic_fetch_add_explicit(&dev->allocated_bytes, req_size, memory_order_relaxed);
 
     VkResult res = next_alloc(device, pAllocateInfo, pAllocator, pMemory);
-
-    pthread_mutex_lock(&g_lock);
-    dev = find_device_locked(dispatch_key(device));
     if (res != VK_SUCCESS) {
-        if (dev && dev->allocated_bytes >= req_size) {
-            dev->allocated_bytes -= req_size;
-        }
-        if (g_total_allocated_bytes >= req_size) {
-            g_total_allocated_bytes -= req_size;
-        }
-        pthread_mutex_unlock(&g_lock);
+        atomic_release_bytes(&dev->allocated_bytes, req_size);
+        atomic_release_bytes(&g_total_allocated_bytes, req_size);
         return res;
     }
-    if (dev) {
-        alloc_node_t *node = (alloc_node_t *)malloc(sizeof(alloc_node_t));
-        if (node) {
-            size_t b = mem_bucket(*pMemory);
-            node->memory = *pMemory;
-            node->size = req_size;
-            node->next = dev->buckets[b];
-            dev->buckets[b] = node;
-        }
+
+    alloc_node_t *node = (alloc_node_t *)malloc(sizeof(alloc_node_t));
+    if (node) {
+        size_t b = mem_bucket(*pMemory);
+        node->memory = *pMemory;
+        node->size = req_size;
+        pthread_mutex_lock(&dev->alloc_lock);
+        node->next = dev->buckets[b];
+        dev->buckets[b] = node;
+        pthread_mutex_unlock(&dev->alloc_lock);
     }
-    pthread_mutex_unlock(&g_lock);
 
     return VK_SUCCESS;
 }
@@ -542,27 +597,30 @@ static VKAPI_ATTR void VKAPI_CALL dra_FreeMemory(
     device_entry_t *dev = find_device_locked(dispatch_key(device));
     if (dev) {
         next_free = dev->free_memory;
-        if (memory != VK_NULL_HANDLE) {
-            size_t b = mem_bucket(memory);
-            alloc_node_t **pp = &dev->buckets[b];
-            while (*pp) {
-                if ((*pp)->memory == memory) {
-                    alloc_node_t *victim = *pp;
-                    *pp = victim->next;
-                    if (dev->allocated_bytes >= victim->size) {
-                        dev->allocated_bytes -= victim->size;
-                    }
-                    if (g_total_allocated_bytes >= victim->size) {
-                        g_total_allocated_bytes -= victim->size;
-                    }
-                    free(victim);
-                    break;
-                }
-                pp = &(*pp)->next;
-            }
-        }
     }
     pthread_mutex_unlock(&g_lock);
+
+    if (dev && memory != VK_NULL_HANDLE) {
+        size_t b = mem_bucket(memory);
+        uint64_t freed_size = 0;
+        pthread_mutex_lock(&dev->alloc_lock);
+        alloc_node_t **pp = &dev->buckets[b];
+        while (*pp) {
+            if ((*pp)->memory == memory) {
+                alloc_node_t *victim = *pp;
+                *pp = victim->next;
+                freed_size = (uint64_t)victim->size;
+                free(victim);
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&dev->alloc_lock);
+        if (freed_size > 0) {
+            atomic_release_bytes(&dev->allocated_bytes, freed_size);
+            atomic_release_bytes(&g_total_allocated_bytes, freed_size);
+        }
+    }
 
     if (next_free) {
         next_free(device, memory, pAllocator);

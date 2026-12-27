@@ -34,6 +34,7 @@ type nodePluginParams struct {
 	devices           []drm.Device
 	cdiWriter         *cdi.Writer
 	dmemBackend       *drm.DMEMBackend
+	powerGov          *drm.PowerGovernor
 	metrics           *nodeMetrics
 	hostLayerLibPath  string
 	hostLayerJSONPath string
@@ -89,22 +90,21 @@ type nodePlugin struct {
 	policy            dra.SlicePolicy
 	cdiWriter         *cdi.Writer
 	dmemBackend       *drm.DMEMBackend
+	powerGov          *drm.PowerGovernor
 	metrics           *nodeMetrics
 	hostLayerLibPath  string
 	hostLayerJSONPath string
 	cancelMain        context.CancelFunc
 
-	mu                sync.RWMutex
-	devices           []drm.Device
-	devicesByName     map[string]drm.Device
-	helper            *kubeletplugin.Helper
-	podStore          cache.Store
-	claimStore        cache.Store
-	lastPublishedGTT  int64
-	lastPressureTaint bool
-	lastPublishTime   time.Time
-	lastPodUsage      map[string]drm.PodUsage
-	lastSnapshot      nodeStatusSnapshot
+	mu             sync.RWMutex
+	devices        []drm.Device
+	devicesByName  map[string]drm.Device
+	helper         *kubeletplugin.Helper
+	podStore       cache.Store
+	claimStore     cache.Store
+	sliceDebouncer *dra.SliceDebouncer
+	lastPodUsage   map[string]drm.PodUsage
+	lastSnapshot   nodeStatusSnapshot
 
 	claimSyncCh chan string
 }
@@ -123,10 +123,12 @@ func newNodePlugin(p nodePluginParams) *nodePlugin {
 		devicesByName:     byName,
 		cdiWriter:         p.cdiWriter,
 		dmemBackend:       p.dmemBackend,
+		powerGov:          p.powerGov,
 		metrics:           p.metrics,
 		hostLayerLibPath:  p.hostLayerLibPath,
 		hostLayerJSONPath: p.hostLayerJSONPath,
 		cancelMain:        p.cancelMain,
+		sliceDebouncer:    dra.NewSliceDebouncer(p.cfg.SliceMinInterval),
 		lastPodUsage:      make(map[string]drm.PodUsage),
 		claimSyncCh:       make(chan string, 128),
 	}
@@ -359,9 +361,6 @@ func (p *nodePlugin) publishSlice(ctx context.Context, force bool) error {
 	}
 	devs := append([]drm.Device(nil), p.devices...)
 	helper := p.helper
-	lastGTT := p.lastPublishedGTT
-	lastTaint := p.lastPressureTaint
-	lastPub := p.lastPublishTime
 	p.mu.Unlock()
 
 	if helper == nil {
@@ -376,18 +375,12 @@ func (p *nodePlugin) publishSlice(ctx context.Context, force bool) error {
 		newTaint = computed[0].MemoryPressureTaint
 	}
 
-	// Debounce ResourceSlice updates unless forced, taint flipped, or GTT changed >= 128 MiB.
-	if !force {
-		delta := newGTT - lastGTT
-		if delta < 0 {
-			delta = -delta
-		}
-		if newTaint == lastTaint && delta < 128*dra.MiB {
-			return nil
-		}
-		if time.Since(lastPub) < 10*time.Second && newTaint == lastTaint {
-			return nil
-		}
+	now := time.Now()
+	p.mu.Lock()
+	shouldPub := p.sliceDebouncer.ShouldPublish(now, newGTT, newTaint, force)
+	p.mu.Unlock()
+	if !shouldPub {
+		return nil
 	}
 
 	if err := helper.PublishResources(ctx, resources); err != nil {
@@ -395,9 +388,7 @@ func (p *nodePlugin) publishSlice(ctx context.Context, force bool) error {
 	}
 
 	p.mu.Lock()
-	p.lastPublishedGTT = newGTT
-	p.lastPressureTaint = newTaint
-	p.lastPublishTime = time.Now()
+	p.sliceDebouncer.RecordPublished(now, newGTT, newTaint)
 	p.mu.Unlock()
 
 	p.logger.Info("published ResourceSlice",
@@ -434,7 +425,7 @@ func (p *nodePlugin) claimBelongsToNode(claim *resourcev1.ResourceClaim) bool {
 }
 
 func (p *nodePlugin) runClaimStatusWorker(ctx context.Context) {
-	periodic := time.NewTicker(15 * time.Second)
+	periodic := time.NewTicker(60 * time.Second)
 	defer periodic.Stop()
 
 	for {
@@ -469,21 +460,32 @@ func (p *nodePlugin) syncAllNodeClaims(ctx context.Context) {
 }
 
 func (p *nodePlugin) syncClaimStatus(ctx context.Context, ns, name string) {
-	claim, err := p.kubeClient.ResourceV1().ResourceClaims(ns).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			p.logger.Warn("get ResourceClaim failed", "claim", ns+"/"+name, "err", err)
+	p.mu.RLock()
+	store := p.claimStore
+	devicesByName := p.devicesByName
+	p.mu.RUnlock()
+
+	var claim *resourcev1.ResourceClaim
+	if store != nil {
+		if obj, exists, err := store.GetByKey(ns + "/" + name); err == nil && exists {
+			if c, ok := obj.(*resourcev1.ResourceClaim); ok {
+				claim = c
+			}
 		}
-		return
+	}
+	if claim == nil {
+		fetched, err := p.kubeClient.ResourceV1().ResourceClaims(ns).Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) {
+				p.logger.Warn("get ResourceClaim failed", "claim", ns+"/"+name, "err", err)
+			}
+			return
+		}
+		claim = fetched
 	}
 	if !p.claimBelongsToNode(claim) {
 		return
 	}
-
-	p.mu.RLock()
-	devicesByName := p.devicesByName
-	usageByPod := p.lastPodUsage
-	p.mu.RUnlock()
 
 	updated := claim.DeepCopy()
 	changed := false
@@ -506,29 +508,14 @@ func (p *nodePlugin) syncClaimStatus(ctx context.Context, ns, name string) {
 			shareIDPtr = &s
 		}
 
-		// Sum live fdinfo usage across pods referencing this claim.
-		var liveGTT, liveVRAM uint64
-		var liveCompute, liveVCN float64
-		for _, ref := range claim.Status.ReservedFor {
-			if ref.Resource == "pods" {
-				if u, ok := usageByPod[strings.ToLower(string(ref.UID))]; ok {
-					liveGTT += u.GTTBytes
-					liveVRAM += u.VRAMBytes
-					liveCompute += u.ComputeSeconds
-					liveVCN += u.VCNSeconds
-				}
-			}
-		}
-
+		// Keep ResourceClaim status limited to static allocation metadata and health conditions.
+		// Live GTT, VRAM, compute, and VCN telemetry is exported via /metrics and /api/v1/status
+		// so etcd is not written on every active inference tick.
 		statusPayload := map[string]any{
 			"card":              dev.CardName,
 			"renderNode":        dev.RenderName,
 			"gttLimitBytes":     consumedOrDefault(alloc.ConsumedCapacity, dra.CapacityGTTMemory, p.policy.GTTDefaultBytes),
 			"vramLimitBytes":    consumedOrDefault(alloc.ConsumedCapacity, dra.CapacityVRAMMemory, p.policy.VRAMDefaultBytes),
-			"gttUsedBytes":      liveGTT,
-			"vramUsedBytes":     liveVRAM,
-			"computeSeconds":    int64(liveCompute),
-			"vcnSeconds":        int64(liveVCN),
 			"dmemCgroupEnabled": p.dmemBackend.Available(),
 		}
 		rawData, _ := json.Marshal(statusPayload)

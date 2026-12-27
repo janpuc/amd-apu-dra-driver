@@ -2,6 +2,7 @@ package dra
 
 import (
 	"testing"
+	"time"
 
 	resourcev1 "k8s.io/api/resource/v1"
 
@@ -120,5 +121,52 @@ func validateCapacityPolicyInvariants(t *testing.T, caps map[resourcev1.Qualifie
 				t.Errorf("%s: default %d not multiple of step %d", name, defV, step)
 			}
 		}
+	}
+}
+
+func TestSliceDebouncerHysteresis(t *testing.T) {
+	d := NewSliceDebouncer(30 * time.Second)
+	t0 := time.Date(2026, 12, 27, 15, 0, 0, 0, time.UTC)
+
+	if !d.ShouldPublish(t0, 1920*MiB, false, false) {
+		t.Fatal("initial publish must succeed")
+	}
+	d.RecordPublished(t0, 1920*MiB, false)
+
+	// Brief 128 MiB dip followed by return to 1920 MiB must not publish.
+	if d.ShouldPublish(t0.Add(5*time.Second), 1792*MiB, false, false) {
+		t.Fatal("transient 128 MiB dip should wait for hold")
+	}
+	if d.ShouldPublish(t0.Add(10*time.Second), 1920*MiB, false, false) {
+		t.Fatal("returning to baseline should reset pending dip")
+	}
+
+	// Sustained 128 MiB shrink publishes after 15s hold.
+	if d.ShouldPublish(t0.Add(20*time.Second), 1792*MiB, false, false) {
+		t.Fatal("first tick of shrink should start timer")
+	}
+	if !d.ShouldPublish(t0.Add(35*time.Second), 1792*MiB, false, false) {
+		t.Fatal("sustained 15s shrink should publish")
+	}
+	d.RecordPublished(t0.Add(35*time.Second), 1792*MiB, false)
+
+	// Recovery waits full 30s hold and min interval.
+	if d.ShouldPublish(t0.Add(40*time.Second), 1920*MiB, false, false) {
+		t.Fatal("first tick of growth should wait")
+	}
+	if d.ShouldPublish(t0.Add(65*time.Second), 1920*MiB, false, false) {
+		t.Fatal("25s growth should still wait")
+	}
+	if !d.ShouldPublish(t0.Add(70*time.Second), 1920*MiB, false, false) {
+		t.Fatal("30s sustained growth should publish")
+	}
+	d.RecordPublished(t0.Add(70*time.Second), 1920*MiB, false)
+
+	// Sharp >= 256 MiB drop and taint transitions publish immediately.
+	if !d.ShouldPublish(t0.Add(72*time.Second), 1664*MiB, false, false) {
+		t.Fatal("256 MiB sharp drop must publish immediately")
+	}
+	if !d.ShouldPublish(t0.Add(72*time.Second), 1920*MiB, true, false) {
+		t.Fatal("pressure taint flip must publish immediately")
 	}
 }

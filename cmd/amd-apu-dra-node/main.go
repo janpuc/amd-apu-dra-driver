@@ -43,6 +43,9 @@ type config struct {
 	VulkanLayerSourceDir    string
 	EnableVulkanLayer       bool
 	EnableBindingConditions bool
+	EnableDPMGovernor       bool
+	DPMIdleHold             time.Duration
+	SliceMinInterval        time.Duration
 	GTTSafetyReserveMiB     uint64
 	VRAMSystemReserveMiB    uint64
 	HostRAMHeadroomMiB      uint64
@@ -64,6 +67,9 @@ func main() {
 	flag.StringVar(&cfg.VulkanLayerSourceDir, "vulkan-layer-source-dir", envOrDefault("VULKAN_LAYER_SOURCE_DIR", "/opt/amd-apu-dra/vulkan"), "Container directory holding libvk_amd_apu_dra.so and manifest")
 	flag.BoolVar(&cfg.EnableVulkanLayer, "enable-vulkan-layer", true, "Inject libvk_amd_apu_dra.so via CDI for compute claims")
 	flag.BoolVar(&cfg.EnableBindingConditions, "enable-binding-conditions", true, "Use DRADeviceBindingConditions health verification before pod binding")
+	flag.BoolVar(&cfg.EnableDPMGovernor, "enable-dpm-governor", true, "Dynamically switch amdgpu DPM between auto and high during compute or VCN activity")
+	flag.DurationVar(&cfg.DPMIdleHold, "dpm-idle-hold", 15*time.Second, "Idle duration before returning amdgpu DPM from high back to auto")
+	flag.DurationVar(&cfg.SliceMinInterval, "slice-min-interval", 30*time.Second, "Minimum hold and interval for ResourceSlice GTT recovery publishes")
 	flag.Uint64Var(&cfg.GTTSafetyReserveMiB, "gtt-safety-reserve-mib", 128, "GTT reserve held back from ResourceSlice capacity (MiB)")
 	flag.Uint64Var(&cfg.VRAMSystemReserveMiB, "vram-system-reserve-mib", 32, "VRAM reserve held back for firmware/display (MiB)")
 	flag.Uint64Var(&cfg.HostRAMHeadroomMiB, "host-ram-headroom-mib", 1024, "Host RAM headroom kept free before shrinking advertised GTT (MiB)")
@@ -130,6 +136,14 @@ func main() {
 	dmemBackend := drm.NewDMEMBackend("/sys/fs/cgroup")
 	logger.Info("cgroup dmem detection complete", "available", dmemBackend.Available())
 
+	cardNames := make([]string, 0, len(devices))
+	for _, d := range devices {
+		cardNames = append(cardNames, d.CardName)
+	}
+	powerGov := drm.NewPowerGovernor("/sys/class/drm", cardNames, cfg.DPMIdleHold, cfg.EnableDPMGovernor)
+	defer powerGov.Close()
+	logger.Info("DPM power governor initialized", "enabled", cfg.EnableDPMGovernor, "idleHold", cfg.DPMIdleHold.String(), "cards", cardNames)
+
 	policy := dra.DefaultSlicePolicy(cfg.DriverName, cfg.NodeName)
 	policy.GTTSafetyReserveBytes = cfg.GTTSafetyReserveMiB * dra.MiB
 	policy.VRAMSystemReserveBytes = cfg.VRAMSystemReserveMiB * dra.MiB
@@ -155,6 +169,7 @@ func main() {
 		devices:           devices,
 		cdiWriter:         cdi.NewWriter(cfg.CDIDir, cfg.DriverName),
 		dmemBackend:       dmemBackend,
+		powerGov:          powerGov,
 		metrics:           metrics,
 		hostLayerLibPath:  hostLayerLib,
 		hostLayerJSONPath: hostLayerJSON,

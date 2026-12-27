@@ -234,7 +234,8 @@ int main(int argc, char **argv) {
     assert(g_observed_queue_priority <= 0.2501f);
     assert(g_observed_global_priority == VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR);
 
-    /* 4. AllocateMemory must enforce hard 128 MiB cap and FreeMemory must restore quota */
+    /* 4. AllocateMemory must use cached quota even if env changes after device creation */
+    setenv("AMD_APU_DRA_GTT_LIMIT_BYTES", "1073741824", 1);
     PFN_vkAllocateMemory alloc_mem = (PFN_vkAllocateMemory)neg.pfnGetDeviceProcAddr(dev, "vkAllocateMemory");
     PFN_vkFreeMemory free_mem = (PFN_vkFreeMemory)neg.pfnGetDeviceProcAddr(dev, "vkFreeMemory");
 

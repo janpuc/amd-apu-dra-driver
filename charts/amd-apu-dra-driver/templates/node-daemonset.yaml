@@ -53,6 +53,9 @@ spec:
             - --metrics-addr=:{{ .Values.node.metricsPort }}
             - --enable-vulkan-layer={{ .Values.node.enableVulkanLayer }}
             - --enable-binding-conditions={{ .Values.node.enableBindingConditions }}
+            - --enable-dpm-governor={{ .Values.node.enableDPMGovernor }}
+            - --dpm-idle-hold={{ .Values.node.dpmIdleHold }}
+            - --slice-min-interval={{ .Values.node.sliceMinInterval }}
             - --gtt-safety-reserve-mib={{ .Values.node.gttSafetyReserveMiB }}
             - --vram-system-reserve-mib={{ .Values.node.vramSystemReserveMiB }}
             - --host-ram-headroom-mib={{ .Values.node.hostRAMHeadroomMiB }}
@@ -108,7 +111,7 @@ spec:
               mountPath: /dev
             - name: sys
               mountPath: /sys
-              readOnly: true
+              readOnly: {{ not .Values.node.enableDPMGovernor }}
             - name: cgroup
               mountPath: /sys/fs/cgroup
               readOnly: true

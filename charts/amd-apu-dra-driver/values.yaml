@@ -19,6 +19,9 @@ node:
   metricsPort: 9101
   enableVulkanLayer: true
   enableBindingConditions: true
+  enableDPMGovernor: true
+  dpmIdleHold: 15s
+  sliceMinInterval: 30s
   gttSafetyReserveMiB: 128
   vramSystemReserveMiB: 32
   hostRAMHeadroomMiB: 1024
