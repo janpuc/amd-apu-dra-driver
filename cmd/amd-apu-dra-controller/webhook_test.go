@@ -196,6 +196,28 @@ func TestMutatingWebhookCouplesGTTIntoMemoryRequest(t *testing.T) {
 	if !foundMediaReq {
 		t.Errorf("expected media pod request 1152Mi, ops=%+v", mediaOps)
 	}
+
+	// Case 4: Partial coupling ratio (0.25 of 896Mi = 224Mi + 320Mi host = 544Mi).
+	partialPod := embedPod.DeepCopy()
+	partialPod.Name = "embed-partial"
+	partialPod.Annotations = map[string]string{dra.AnnotationGTTCouplingRatio: "0.25"}
+	rawPartial, _ := json.Marshal(partialPod)
+	partialResp := mutator.admit(context.Background(), &admissionv1.AdmissionRequest{
+		UID:       "req-4",
+		Namespace: "ai",
+		Object:    runtime.RawExtension{Raw: rawPartial},
+	})
+	var partialOps []jsonPatchOp
+	_ = json.Unmarshal(partialResp.Patch, &partialOps)
+	foundPartialReq := false
+	for _, op := range partialOps {
+		if op.Path == "/spec/containers/0/resources/requests/memory" && op.Value == "544Mi" {
+			foundPartialReq = true
+		}
+	}
+	if !foundPartialReq {
+		t.Errorf("expected partial-coupled pod request 544Mi, ops=%+v", partialOps)
+	}
 }
 
 func TestLeasePreemptionByPriority(t *testing.T) {

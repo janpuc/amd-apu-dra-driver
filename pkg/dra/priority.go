@@ -27,6 +27,7 @@ const (
 	AnnotationGTTCoupled            = "apu.amd.com/gtt-coupled"
 	AnnotationOriginalMemoryRequest = "apu.amd.com/original-memory-request"
 	AnnotationCoupledGTTMemory      = "apu.amd.com/coupled-gtt-memory"
+	AnnotationGTTCouplingRatio      = "apu.amd.com/gtt-coupling-ratio"
 	AnnotationEffectiveMemoryReq    = "apu.amd.com/effective-memory-request"
 	AnnotationMemoryLimitRaised     = "apu.amd.com/memory-limit-raised"
 	AnnotationPriority              = "apu.amd.com/priority"

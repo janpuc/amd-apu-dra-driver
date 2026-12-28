@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -132,6 +134,28 @@ func (m *podMutator) admit(ctx context.Context, req *admissionv1.AdmissionReques
 type claimGTTInfo struct {
 	gttBytes int64
 	priority string
+	ratio    float64
+}
+
+func parseCouplingRatio(anns map[string]string) (float64, bool) {
+	if anns == nil {
+		return 1.0, false
+	}
+	raw, ok := anns[dra.AnnotationGTTCouplingRatio]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return 1.0, false
+	}
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 1.0, false
+	}
+	if v < 0.0 {
+		v = 0.0
+	}
+	if v > 1.0 {
+		v = 1.0
+	}
+	return v, true
 }
 
 func (m *podMutator) buildPodPatch(ctx context.Context, namespace string, pod *corev1.Pod) ([]byte, bool, error) {
@@ -177,17 +201,29 @@ func (m *podMutator) buildPodPatch(ctx context.Context, namespace string, pod *c
 		} else {
 			prio = dra.InferPriority(vcns, cus)
 		}
-		claimInfo[podClaim.Name] = claimGTTInfo{
-			gttBytes: gttBytes,
-			priority: prio,
+		ratio := 1.0
+		if r, ok := parseCouplingRatio(pod.Annotations); ok {
+			ratio = r
+		} else if r, ok := parseCouplingRatio(claimAnns); ok {
+			ratio = r
 		}
-		totalPodGTT += gttBytes
+		coupledBytes := int64(math.Round(float64(gttBytes) * ratio))
+		if coupledBytes > 0 && ratio < 1.0 {
+			// Round up to nearest MiB for clean Kubernetes quantities.
+			coupledBytes = ((coupledBytes + dra.MiB - 1) / dra.MiB) * dra.MiB
+		}
+		claimInfo[podClaim.Name] = claimGTTInfo{
+			gttBytes: coupledBytes,
+			priority: prio,
+			ratio:    ratio,
+		}
+		totalPodGTT += coupledBytes
 		if derivedPriority == "" || dra.PriorityRank(prio) > dra.PriorityRank(derivedPriority) {
 			derivedPriority = prio
 		}
 	}
 
-	if totalPodGTT == 0 || len(pod.Spec.Containers) == 0 {
+	if len(claimInfo) == 0 || len(pod.Spec.Containers) == 0 {
 		return nil, false, nil
 	}
 

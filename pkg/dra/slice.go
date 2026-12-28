@@ -51,9 +51,9 @@ func DefaultSlicePolicy(driverName, nodeName string) SlicePolicy {
 		GTTStepBytes:            64 * MiB,
 		GTTMinBytes:             64 * MiB,
 		GTTDefaultBytes:         256 * MiB,
-		VRAMStepBytes:           32 * MiB,
-		VRAMMinBytes:            32 * MiB,
-		VRAMDefaultBytes:        32 * MiB,
+		VRAMStepBytes:           16 * MiB,
+		VRAMMinBytes:            16 * MiB,
+		VRAMDefaultBytes:        16 * MiB,
 		VCNSessions:             4,
 		DefaultComputeUnits:     11,
 		EnableBindingConditions: true,
@@ -125,7 +125,7 @@ func ComputeCapacity(dev drm.Device, mem drm.HostMemorySnapshot, p SlicePolicy) 
 	}
 	vStep := uint64(p.VRAMStepBytes)
 	if vStep == 0 {
-		vStep = 32 * MiB
+		vStep = 16 * MiB
 	}
 	advVRAM = (advVRAM / vStep) * vStep
 
