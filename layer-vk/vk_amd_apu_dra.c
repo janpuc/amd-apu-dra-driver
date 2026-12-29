@@ -526,6 +526,17 @@ static VKAPI_ATTR void VKAPI_CALL dra_DestroyDevice(
     }
 }
 
+static bool is_host_pointer_import(const VkMemoryAllocateInfo *ai) {
+    const VkBaseInStructure *cur = (const VkBaseInStructure *)ai->pNext;
+    while (cur) {
+        if (cur->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
+            return true;
+        }
+        cur = cur->pNext;
+    }
+    return false;
+}
+
 static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
     VkDevice device,
     const VkMemoryAllocateInfo *pAllocateInfo,
@@ -549,6 +560,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
     next_alloc = dev->allocate_memory;
     gtt_limit = dev->gtt_limit_bytes;
     pthread_mutex_unlock(&g_lock);
+
+    // Zero-copy host-pointer imports (VK_EXT_external_memory_host / amdgpu userptr) map
+    // host RAM already accounted for by the container memory cgroup rather than TTM GTT.
+    if (is_host_pointer_import(pAllocateInfo)) {
+        return next_alloc(device, pAllocateInfo, pAllocator, pMemory);
+    }
 
     // Lock-free atomic quota reservation before calling downstream ICD.
     uint64_t cur = 0;

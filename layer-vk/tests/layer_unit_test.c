@@ -252,6 +252,23 @@ int main(int argc, char **argv) {
     assert(alloc_mem(dev, &mai, NULL, &m3) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(g_mock_alloc_calls == calls_before);
 
+    /* Host-pointer imports (VK_EXT_external_memory_host) bypass TTM GTT quota */
+    VkImportMemoryHostPointerInfoEXT hp_info = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+        .pNext = NULL,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+        .pHostPointer = (void *)0x100000,
+    };
+    VkMemoryAllocateInfo mai_host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &hp_info,
+        .allocationSize = 256ULL * 1024 * 1024,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory mh = VK_NULL_HANDLE;
+    assert(alloc_mem(dev, &mai_host, NULL, &mh) == VK_SUCCESS);
+    free_mem(dev, mh, NULL);
+
     /* Freeing m1 allows m3 to succeed */
     free_mem(dev, m1, NULL);
     assert(alloc_mem(dev, &mai, NULL, &m3) == VK_SUCCESS);
