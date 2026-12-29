@@ -348,15 +348,44 @@ func (p *nodePlugin) checkAllHealthy() error {
 	return nil
 }
 
+func (p *nodePlugin) allocatedGTTByDevice() (map[string]uint64, bool) {
+	p.mu.RLock()
+	store := p.claimStore
+	p.mu.RUnlock()
+	if store == nil {
+		return nil, false
+	}
+	totals := make(map[string]uint64)
+	for _, obj := range store.List() {
+		claim, ok := obj.(*resourcev1.ResourceClaim)
+		if !ok || !p.claimBelongsToNode(claim) {
+			continue
+		}
+		for _, alloc := range claim.Status.Allocation.Devices.Results {
+			if alloc.Driver != p.cfg.DriverName || alloc.Pool != p.cfg.NodeName {
+				continue
+			}
+			gtt := consumedOrDefault(alloc.ConsumedCapacity, dra.CapacityGTTMemory, p.policy.GTTDefaultBytes)
+			if gtt > 0 {
+				totals[alloc.Device] += uint64(gtt)
+			}
+		}
+	}
+	return totals, true
+}
+
 func (p *nodePlugin) publishSlice(ctx context.Context, force bool) error {
 	mem, err := drm.ReadHostMemory("/proc")
 	if err != nil {
 		p.logger.Warn("failed to read host memory snapshot", "err", err)
 	}
+	allocByDev, allocKnown := p.allocatedGTTByDevice()
 
 	p.mu.Lock()
 	for i := range p.devices {
 		_ = drm.RefreshUsage(&p.devices[i], drm.DiscoverOptions{})
+		p.devices[i].AllocatedGTTKnown = allocKnown
+		p.devices[i].AllocatedGTT = allocByDev[p.devices[i].Name]
 		p.devicesByName[p.devices[i].Name] = p.devices[i]
 	}
 	devs := append([]drm.Device(nil), p.devices...)

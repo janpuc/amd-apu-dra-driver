@@ -89,6 +89,49 @@ func TestBuildDriverResourcesTightRAMAndPSI(t *testing.T) {
 	validateCapacityPolicyInvariants(t, sliceDev.Capacity)
 }
 
+func TestComputeCapacityCapsOverClaimGTT(t *testing.T) {
+	// Reproduces the node-pressure bug: a pod claimed 2304 MiB GTT but used 6923 MiB,
+	// driving MemAvailable down to 550 MiB. Advertised GTT must NOT inflate to 6400 MiB.
+	dev := drm.Device{
+		Name:              "apu-0-128",
+		CardName:          "card0",
+		GTTTotal:          8192 * MiB,
+		GTTUsed:           6923 * MiB,
+		AllocatedGTT:      2304 * MiB,
+		AllocatedGTTKnown: true,
+		VRAMTotal:         256 * MiB,
+		ComputeUnits:      11,
+	}
+	mem := drm.HostMemorySnapshot{
+		MemTotalBytes:     15652 * MiB,
+		MemAvailableBytes: 550 * MiB,
+		PSIAvailable:      true,
+		PSISomeAvg10:      45.0,
+	}
+	policy := DefaultSlicePolicy("apu.amd.com", "k8s-2")
+	capInfo := ComputeCapacity(dev, mem, policy)
+
+	// effectiveRAM = 550 + 2304 = 2854; ramBoundedGTT = 2854 - 1024 = 1830 -> rounded down to 1792 MiB.
+	// Since 1792 < 2304 allocated, scheduler sees 0 free GTT instead of 4096 MiB free.
+	if capInfo.AdvertisedGTTBytes != 1792*MiB {
+		t.Fatalf("expected advertised GTT 1792 MiB, got %d MiB", capInfo.AdvertisedGTTBytes/MiB)
+	}
+	if !capInfo.MemoryPressureTaint {
+		t.Fatalf("expected memory pressure taint")
+	}
+
+	// Also test hardware GTT aperture cap when host RAM is abundant:
+	// maxGTT=8064, unclaimed=6923-2304=4619 -> hwBounded=3445 -> rounded down to 3392 MiB.
+	abundantMem := drm.HostMemorySnapshot{
+		MemTotalBytes:     64000 * MiB,
+		MemAvailableBytes: 32000 * MiB,
+	}
+	capHW := ComputeCapacity(dev, abundantMem, policy)
+	if capHW.AdvertisedGTTBytes != 3392*MiB {
+		t.Fatalf("expected hardware-bounded GTT 3392 MiB, got %d MiB", capHW.AdvertisedGTTBytes/MiB)
+	}
+}
+
 func validateCapacityPolicyInvariants(t *testing.T, caps map[resourcev1.QualifiedName]resourcev1.DeviceCapacity) {
 	t.Helper()
 	for name, capVal := range caps {

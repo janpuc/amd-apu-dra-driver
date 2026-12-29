@@ -43,9 +43,11 @@ type Device struct {
 	PCIBusID     string
 	PCIeRoot     string
 	NUMANode     int64
-	GTTTotal     uint64
-	GTTUsed      uint64
-	VRAMTotal    uint64
+	GTTTotal          uint64
+	GTTUsed           uint64
+	AllocatedGTT      uint64
+	AllocatedGTTKnown bool
+	VRAMTotal         uint64
 	VRAMUsed     uint64
 	VisVRAMTotal uint64
 	VisVRAMUsed  uint64

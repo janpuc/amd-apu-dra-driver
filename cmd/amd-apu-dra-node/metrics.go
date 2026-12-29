@@ -235,9 +235,13 @@ func (p *nodePlugin) collectOnce(ctx context.Context) {
 		usageMap = map[string]drm.PodUsage{}
 	}
 
+	allocByDev, allocKnown := p.allocatedGTTByDevice()
+
 	p.mu.Lock()
 	for i := range p.devices {
 		_ = drm.RefreshUsage(&p.devices[i], drm.DiscoverOptions{})
+		p.devices[i].AllocatedGTTKnown = allocKnown
+		p.devices[i].AllocatedGTT = allocByDev[p.devices[i].Name]
 		p.devicesByName[p.devices[i].Name] = p.devices[i]
 	}
 	devs := append([]drm.Device(nil), p.devices...)

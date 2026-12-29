@@ -281,6 +281,9 @@ func (a *priorityArbiter) evaluateNode(ctx context.Context, snap nodeStatusRespo
 		if err != nil {
 			continue
 		}
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		resp, err := a.httpClient.Do(req)
 		if err != nil {
 			a.logger.Warn("sleep hook failed", "node", snap.NodeName, "pod", c.namespace+"/"+c.name, "url", c.sleepURL, "err", err)
@@ -405,6 +408,7 @@ func (a *priorityArbiter) acquireLease(ctx context.Context, req LeaseRequest, tt
 		if le.SleepCallbackURL != "" {
 			cbReq, err := http.NewRequestWithContext(ctx, http.MethodPost, le.SleepCallbackURL, nil)
 			if err == nil {
+				cbReq.Header.Set("Content-Type", "application/json")
 				if cbResp, err := a.httpClient.Do(cbReq); err == nil {
 					_ = cbResp.Body.Close()
 				}

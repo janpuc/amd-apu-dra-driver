@@ -252,7 +252,7 @@ int main(int argc, char **argv) {
     assert(alloc_mem(dev, &mai, NULL, &m3) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(g_mock_alloc_calls == calls_before);
 
-    /* Host-pointer imports (VK_EXT_external_memory_host) bypass TTM GTT quota */
+    /* Host-pointer imports (VK_EXT_external_memory_host) must count against GTT quota */
     VkImportMemoryHostPointerInfoEXT hp_info = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
         .pNext = NULL,
@@ -262,15 +262,19 @@ int main(int argc, char **argv) {
     VkMemoryAllocateInfo mai_host = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = &hp_info,
-        .allocationSize = 256ULL * 1024 * 1024,
+        .allocationSize = 64ULL * 1024 * 1024,
         .memoryTypeIndex = 0,
     };
     VkDeviceMemory mh = VK_NULL_HANDLE;
-    assert(alloc_mem(dev, &mai_host, NULL, &mh) == VK_SUCCESS);
-    free_mem(dev, mh, NULL);
+    calls_before = g_mock_alloc_calls;
+    assert(alloc_mem(dev, &mai_host, NULL, &mh) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(g_mock_alloc_calls == calls_before);
 
-    /* Freeing m1 allows m3 to succeed */
+    /* Freeing m1 frees 64 MiB, allowing host-pointer import within quota and releasing on free */
     free_mem(dev, m1, NULL);
+    assert(alloc_mem(dev, &mai_host, NULL, &mh) == VK_SUCCESS);
+    assert(alloc_mem(dev, &mai, NULL, &m3) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    free_mem(dev, mh, NULL);
     assert(alloc_mem(dev, &mai, NULL, &m3) == VK_SUCCESS);
 
     free_mem(dev, m2, NULL);

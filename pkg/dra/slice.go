@@ -76,17 +76,35 @@ func ComputeCapacity(dev drm.Device, mem drm.HostMemorySnapshot, p SlicePolicy) 
 		maxGTT = dev.GTTTotal - p.GTTSafetyReserveBytes
 	}
 
-	// Effective physical RAM available for GTT = MemAvailable + activeGTTUsed - HostRAMHeadroom.
-	// Adding back dev.GTTUsed avoids double-subtracting memory already backing current GPU pods.
-	effectiveRAM := mem.MemAvailableBytes + dev.GTTUsed
+	// Guard against over-claim or unmanaged GTT usage in both bounds when DRA claim totals are known:
+	// 1. Hardware GTT aperture: subtract GTT used beyond allocated DRA claims from maxGTT.
+	// 2. Host RAM headroom: credit back at most allocated DRA claims when adding GTTUsed to MemAvailable.
+	creditedGTT := dev.GTTUsed
+	var unclaimedGTT uint64
+	if dev.AllocatedGTTKnown && dev.GTTUsed > dev.AllocatedGTT {
+		creditedGTT = dev.AllocatedGTT
+		unclaimedGTT = dev.GTTUsed - dev.AllocatedGTT
+	}
+
+	hwBoundedGTT := maxGTT
+	if unclaimedGTT >= hwBoundedGTT {
+		hwBoundedGTT = 0
+	} else {
+		hwBoundedGTT -= unclaimedGTT
+	}
+
+	// Effective physical RAM available for GTT = MemAvailable + creditedGTT - HostRAMHeadroom.
+	// Adding back creditedGTT avoids double-subtracting memory already accounted for by DRA claims
+	// without inflating advertised capacity when a workload exceeds its claim.
+	effectiveRAM := mem.MemAvailableBytes + creditedGTT
 	var ramBoundedGTT uint64
 	if mem.MemTotalBytes == 0 {
-		ramBoundedGTT = maxGTT
+		ramBoundedGTT = hwBoundedGTT
 	} else if effectiveRAM > p.HostRAMHeadroomBytes {
 		ramBoundedGTT = effectiveRAM - p.HostRAMHeadroomBytes
 	}
 
-	advGTT := maxGTT
+	advGTT := hwBoundedGTT
 	if ramBoundedGTT < advGTT {
 		advGTT = ramBoundedGTT
 	}
