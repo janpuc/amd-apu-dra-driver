@@ -1,6 +1,7 @@
 package dra
 
 import (
+	"math"
 	"time"
 
 	resourcev1 "k8s.io/api/resource/v1"
@@ -22,6 +23,7 @@ type SlicePolicy struct {
 	GTTSafetyReserveBytes   uint64
 	VRAMSystemReserveBytes  uint64
 	HostRAMHeadroomBytes    uint64
+	GTTOvercommitRatio      float64
 	CriticalRAMBytes        uint64
 	CriticalPSISomeAvg10    float64
 	GTTStepBytes            int64
@@ -46,6 +48,7 @@ func DefaultSlicePolicy(driverName, nodeName string) SlicePolicy {
 		GTTSafetyReserveBytes:   128 * MiB,
 		VRAMSystemReserveBytes:  32 * MiB,
 		HostRAMHeadroomBytes:    1024 * MiB,
+		GTTOvercommitRatio:      1.0,
 		CriticalRAMBytes:        512 * MiB,
 		CriticalPSISomeAvg10:    15.0,
 		GTTStepBytes:            64 * MiB,
@@ -107,6 +110,12 @@ func ComputeCapacity(dev drm.Device, mem drm.HostMemorySnapshot, p SlicePolicy) 
 	advGTT := hwBoundedGTT
 	if ramBoundedGTT < advGTT {
 		advGTT = ramBoundedGTT
+	}
+
+	// Optional scheduling overcommit for time-sliced/sleeping DRA models coordinated
+	// at runtime by the arbiter lease budget and per-pod Vulkan GTT quota layer.
+	if p.GTTOvercommitRatio > 1.0 && advGTT > 0 {
+		advGTT = uint64(math.Floor(float64(advGTT) * p.GTTOvercommitRatio))
 	}
 
 	step := uint64(p.GTTStepBytes)

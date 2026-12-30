@@ -49,6 +49,7 @@ type config struct {
 	GTTSafetyReserveMiB     uint64
 	VRAMSystemReserveMiB    uint64
 	HostRAMHeadroomMiB      uint64
+	GTTOvercommitRatio      float64
 	CriticalRAMMiB          uint64
 	CriticalPSISomeAvg10    float64
 	VCNSessions             int64
@@ -73,6 +74,7 @@ func main() {
 	flag.Uint64Var(&cfg.GTTSafetyReserveMiB, "gtt-safety-reserve-mib", 128, "GTT reserve held back from ResourceSlice capacity (MiB)")
 	flag.Uint64Var(&cfg.VRAMSystemReserveMiB, "vram-system-reserve-mib", 32, "VRAM reserve held back for firmware/display (MiB)")
 	flag.Uint64Var(&cfg.HostRAMHeadroomMiB, "host-ram-headroom-mib", 1024, "Host RAM headroom kept free before shrinking advertised GTT (MiB)")
+	flag.Float64Var(&cfg.GTTOvercommitRatio, "gtt-overcommit-ratio", 1.0, "Multiplier for schedulable ResourceSlice GTT capacity when time-slicing sleeping workloads (>=1.0)")
 	flag.Uint64Var(&cfg.CriticalRAMMiB, "critical-ram-mib", 512, "MemAvailable floor below which a NoSchedule device taint is applied (MiB)")
 	flag.Float64Var(&cfg.CriticalPSISomeAvg10, "critical-psi-some-avg10", 15.0, "Memory PSI some avg10 threshold for applying a NoSchedule device taint")
 	flag.Int64Var(&cfg.VCNSessions, "vcn-sessions", 4, "Advertised VCN media sessions per APU")
@@ -148,6 +150,7 @@ func main() {
 	policy.GTTSafetyReserveBytes = cfg.GTTSafetyReserveMiB * dra.MiB
 	policy.VRAMSystemReserveBytes = cfg.VRAMSystemReserveMiB * dra.MiB
 	policy.HostRAMHeadroomBytes = cfg.HostRAMHeadroomMiB * dra.MiB
+	policy.GTTOvercommitRatio = cfg.GTTOvercommitRatio
 	policy.CriticalRAMBytes = cfg.CriticalRAMMiB * dra.MiB
 	policy.CriticalPSISomeAvg10 = cfg.CriticalPSISomeAvg10
 	policy.VCNSessions = cfg.VCNSessions

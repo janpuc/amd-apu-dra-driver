@@ -25,6 +25,7 @@ node:
   gttSafetyReserveMiB: 128
   vramSystemReserveMiB: 32
   hostRAMHeadroomMiB: 1024
+  gttOvercommitRatio: 1.0
   criticalRAMMiB: 512
   criticalPSISomeAvg10: 15.0
   vcnSessions: 4

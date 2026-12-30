@@ -59,6 +59,7 @@ spec:
             - --gtt-safety-reserve-mib={{ .Values.node.gttSafetyReserveMiB }}
             - --vram-system-reserve-mib={{ .Values.node.vramSystemReserveMiB }}
             - --host-ram-headroom-mib={{ .Values.node.hostRAMHeadroomMiB }}
+            - --gtt-overcommit-ratio={{ .Values.node.gttOvercommitRatio | default 1.0 }}
             - --critical-ram-mib={{ .Values.node.criticalRAMMiB }}
             - --critical-psi-some-avg10={{ .Values.node.criticalPSISomeAvg10 }}
             - --vcn-sessions={{ .Values.node.vcnSessions }}

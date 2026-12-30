@@ -213,3 +213,27 @@ func TestSliceDebouncerHysteresis(t *testing.T) {
 		t.Fatal("pressure taint flip must publish immediately")
 	}
 }
+
+func TestComputeCapacity_GTTOvercommitRatio(t *testing.T) {
+	dev := drm.Device{
+		Name:         "apu-0-128",
+		GTTTotal:     8192 * MiB,
+		VRAMTotal:    512 * MiB,
+		ComputeUnits: 11,
+	}
+	mem := drm.HostMemorySnapshot{
+		MemTotalBytes:     16384 * MiB,
+		MemAvailableBytes: 7168 * MiB,
+	}
+	p := DefaultSlicePolicy(DefaultDriverName, "k8s-0")
+	p.GTTOvercommitRatio = 1.5
+	capInfo := ComputeCapacity(dev, mem, p)
+	// Base RAM-bounded GTT is (7168 - 1024) = 6144 MiB; at 1.5x overcommit = 9216 MiB.
+	want := int64(9216 * MiB)
+	if capInfo.AdvertisedGTTBytes != want {
+		t.Fatalf("AdvertisedGTTBytes = %d MiB, want %d MiB", capInfo.AdvertisedGTTBytes/MiB, want/MiB)
+	}
+	if capInfo.MemoryPressureTaint {
+		t.Fatal("expected no memory pressure taint")
+	}
+}
