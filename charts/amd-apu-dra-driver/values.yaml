@@ -23,7 +23,7 @@ node:
   dpmIdleHold: 15s
   sliceMinInterval: 30s
   gttSafetyReserveMiB: 128
-  vramSystemReserveMiB: 32
+  vramSystemReserveMiB: 64
   hostRAMHeadroomMiB: 1024
   gttOvercommitRatio: 1.0
   criticalRAMMiB: 512

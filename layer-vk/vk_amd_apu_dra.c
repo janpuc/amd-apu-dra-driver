@@ -26,6 +26,7 @@ typedef struct {
     PFN_vkCreateDevice create_device;
 
     uint64_t gtt_limit_bytes;
+    uint64_t vram_limit_bytes;
     float queue_priority_cap;
     VkQueueGlobalPriorityKHR global_priority_cap;
 } instance_entry_t;
@@ -33,6 +34,7 @@ typedef struct {
 typedef struct alloc_node {
     VkDeviceMemory memory;
     VkDeviceSize size;
+    bool charged_vram;
     struct alloc_node *next;
 } alloc_node_t;
 
@@ -45,7 +47,13 @@ typedef struct {
     PFN_vkFreeMemory free_memory;
 
     uint64_t gtt_limit_bytes;
+    uint64_t vram_limit_bytes;
     _Atomic uint64_t allocated_bytes;
+    _Atomic uint64_t vram_allocated_bytes;
+    _Atomic uint32_t vram_spill_logged;
+    uint32_t mem_type_count;
+    bool is_device_local[VK_MAX_MEMORY_TYPES];
+    int32_t gtt_fallback_mt[VK_MAX_MEMORY_TYPES];
     pthread_mutex_t alloc_lock;
     bool alloc_lock_init;
     alloc_node_t *buckets[ALLOC_TABLE_BUCKETS];
@@ -55,6 +63,7 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static instance_entry_t g_instances[MAX_INSTANCES];
 static device_entry_t g_devices[MAX_DEVICES];
 static _Atomic uint64_t g_total_allocated_bytes = 0;
+static _Atomic uint64_t g_total_vram_allocated_bytes = 0;
 
 static uint64_t read_env_u64(const char *name) {
     const char *v = getenv(name);
@@ -71,6 +80,10 @@ static uint64_t read_env_u64(const char *name) {
 
 static uint64_t read_gtt_limit_bytes(void) {
     return read_env_u64("AMD_APU_DRA_GTT_LIMIT_BYTES");
+}
+
+static uint64_t read_vram_limit_bytes(void) {
+    return read_env_u64("AMD_APU_DRA_VRAM_LIMIT_BYTES");
 }
 
 static float read_queue_priority_cap(void) {
@@ -158,16 +171,21 @@ static device_entry_t *alloc_device_locked(void *key) {
             pthread_mutex_init(&g_devices[i].alloc_lock, NULL);
             g_devices[i].alloc_lock_init = true;
             atomic_store_explicit(&g_devices[i].allocated_bytes, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_devices[i].vram_allocated_bytes, 0, memory_order_relaxed);
+            atomic_store_explicit(&g_devices[i].vram_spill_logged, 0, memory_order_relaxed);
+            for (uint32_t m = 0; m < VK_MAX_MEMORY_TYPES; m++) {
+                g_devices[i].gtt_fallback_mt[m] = -1;
+            }
             return &g_devices[i];
         }
     }
     return NULL;
 }
 
-static bool atomic_try_reserve(uint64_t req_size, uint64_t gtt_limit, uint64_t *observed_cur) {
-    uint64_t cur = atomic_load_explicit(&g_total_allocated_bytes, memory_order_relaxed);
+static bool atomic_try_reserve_counter(_Atomic uint64_t *counter, uint64_t req_size, uint64_t limit, uint64_t *observed_cur) {
+    uint64_t cur = atomic_load_explicit(counter, memory_order_relaxed);
     for (;;) {
-        if (gtt_limit > 0 && (req_size > gtt_limit || cur > gtt_limit - req_size)) {
+        if (limit > 0 && (req_size > limit || cur > limit - req_size)) {
             if (observed_cur) {
                 *observed_cur = cur;
             }
@@ -175,10 +193,14 @@ static bool atomic_try_reserve(uint64_t req_size, uint64_t gtt_limit, uint64_t *
         }
         uint64_t next = cur + req_size;
         if (atomic_compare_exchange_weak_explicit(
-                &g_total_allocated_bytes, &cur, next, memory_order_acq_rel, memory_order_relaxed)) {
+                counter, &cur, next, memory_order_acq_rel, memory_order_relaxed)) {
             return true;
         }
     }
+}
+
+static bool atomic_try_reserve(uint64_t req_size, uint64_t gtt_limit, uint64_t *observed_cur) {
+    return atomic_try_reserve_counter(&g_total_allocated_bytes, req_size, gtt_limit, observed_cur);
 }
 
 static void atomic_release_bytes(_Atomic uint64_t *counter, uint64_t amount) {
@@ -190,6 +212,105 @@ static void atomic_release_bytes(_Atomic uint64_t *counter, uint64_t amount) {
             return;
         }
     }
+}
+
+static int count_bits_u32(uint32_t x) {
+    int c = 0;
+    while (x) {
+        c += (int)(x & 1u);
+        x >>= 1;
+    }
+    return c;
+}
+
+/*
+ * Builds per-memory-type VRAM classification and pure-GTT spillover targets.
+ * On unified-memory AMD APUs (RADV Raven/Picasso/Renoir), DEVICE_LOCAL memory types
+ * map to AMDGPU_GEM_DOMAIN_VRAM | AMDGPU_GEM_DOMAIN_GTT and greedily fill the small
+ * carved-out VRAM (e.g. 256 MiB) first, which can starve amdgpu VM page tables
+ * (BO_VA -12 / -ENOMEM). Spilling over-quota DEVICE_LOCAL allocations to a matching
+ * non-DEVICE_LOCAL (pure AMDGPU_GEM_DOMAIN_GTT) type preserves bandwidth and keeps
+ * per-pod VRAM strictly within AMD_APU_DRA_VRAM_LIMIT_BYTES.
+ */
+static void init_device_mem_map(device_entry_t *dev, const VkPhysicalDeviceMemoryProperties *props) {
+    if (!dev || !props) {
+        return;
+    }
+    uint32_t count = props->memoryTypeCount;
+    if (count > VK_MAX_MEMORY_TYPES) {
+        count = VK_MAX_MEMORY_TYPES;
+    }
+    dev->mem_type_count = count;
+
+    for (uint32_t i = 0; i < count; i++) {
+        VkMemoryPropertyFlags flags = props->memoryTypes[i].propertyFlags;
+        uint32_t heap = props->memoryTypes[i].heapIndex;
+        VkMemoryHeapFlags hflags = (heap < props->memoryHeapCount) ? props->memoryHeaps[heap].flags : 0;
+        dev->is_device_local[i] =
+            ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) ||
+            ((hflags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0);
+        dev->gtt_fallback_mt[i] = -1;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (!dev->is_device_local[i]) {
+            continue;
+        }
+        VkMemoryPropertyFlags src_flags = props->memoryTypes[i].propertyFlags;
+        VkMemoryPropertyFlags req_non_local = src_flags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        bool want_uncached = (src_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0;
+
+        int32_t best = -1;
+        int best_extra = 999;
+
+        for (int pass = 0; pass < 2 && best < 0; pass++) {
+            for (uint32_t j = 0; j < count; j++) {
+                if (dev->is_device_local[j]) {
+                    continue;
+                }
+                VkMemoryPropertyFlags j_flags = props->memoryTypes[j].propertyFlags;
+                if ((j_flags & req_non_local) != req_non_local) {
+                    continue;
+                }
+                if (pass == 0 && want_uncached && (j_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) {
+                    continue;
+                }
+                /* Prefer minimal extra flags beyond HOST_VISIBLE|HOST_COHERENT (avoid DEVICE_UNCACHED unless requested). */
+                VkMemoryPropertyFlags extra = j_flags & ~(req_non_local | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                int score = count_bits_u32((uint32_t)extra);
+                if (best < 0 || score < best_extra) {
+                    best = (int32_t)j;
+                    best_extra = score;
+                }
+            }
+        }
+        dev->gtt_fallback_mt[i] = best;
+    }
+}
+
+static bool is_host_pointer_import(const VkMemoryAllocateInfo *info) {
+    const VkBaseInStructure *cur = (const VkBaseInStructure *)info->pNext;
+    while (cur) {
+        if (cur->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
+            return true;
+        }
+        cur = cur->pNext;
+    }
+    return false;
+}
+
+static bool is_dedicated_image_alloc(const VkMemoryAllocateInfo *info) {
+    const VkBaseInStructure *cur = (const VkBaseInStructure *)info->pNext;
+    while (cur) {
+        if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+            const VkMemoryDedicatedAllocateInfo *ded = (const VkMemoryDedicatedAllocateInfo *)cur;
+            if (ded->image != VK_NULL_HANDLE) {
+                return true;
+            }
+        }
+        cur = cur->pNext;
+    }
+    return false;
 }
 
 static void free_device_alloc_table(device_entry_t *dev) {
@@ -207,6 +328,8 @@ static void free_device_alloc_table(device_entry_t *dev) {
     }
     uint64_t dev_alloc = atomic_exchange_explicit(&dev->allocated_bytes, 0, memory_order_acq_rel);
     atomic_release_bytes(&g_total_allocated_bytes, dev_alloc);
+    uint64_t dev_vram = atomic_exchange_explicit(&dev->vram_allocated_bytes, 0, memory_order_acq_rel);
+    atomic_release_bytes(&g_total_vram_allocated_bytes, dev_vram);
     if (dev->alloc_lock_init) {
         pthread_mutex_unlock(&dev->alloc_lock);
         pthread_mutex_destroy(&dev->alloc_lock);
@@ -298,6 +421,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateInstance(
     }
 
     uint64_t gtt_limit = read_gtt_limit_bytes();
+    uint64_t vram_limit = read_vram_limit_bytes();
     float queue_cap = read_queue_priority_cap();
     VkQueueGlobalPriorityKHR global_cap = read_global_priority_cap();
 
@@ -312,14 +436,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateInstance(
         entry->get_mem_props2_khr = (PFN_vkGetPhysicalDeviceMemoryProperties2)next_gipa(*pInstance, "vkGetPhysicalDeviceMemoryProperties2KHR");
         entry->create_device = (PFN_vkCreateDevice)next_gipa(*pInstance, "vkCreateDevice");
         entry->gtt_limit_bytes = gtt_limit;
+        entry->vram_limit_bytes = vram_limit;
         entry->queue_priority_cap = queue_cap;
         entry->global_priority_cap = global_cap;
     }
     pthread_mutex_unlock(&g_lock);
 
-    if (gtt_limit > 0) {
-        fprintf(stderr, "[amd-apu-dra-vk] active: gtt_limit=%llu MiB queue_cap=%.2f\n",
+    if (gtt_limit > 0 || vram_limit > 0) {
+        fprintf(stderr, "[amd-apu-dra-vk] active: gtt_limit=%llu MiB vram_limit=%llu MiB queue_cap=%.2f\n",
                 (unsigned long long)(gtt_limit / (1024ULL * 1024ULL)),
+                (unsigned long long)(vram_limit / (1024ULL * 1024ULL)),
                 queue_cap);
     }
     return VK_SUCCESS;
@@ -406,7 +532,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateDevice(
     chain->u.pLayerInfo = chain->u.pLayerInfo->pNext;
 
     PFN_vkCreateDevice next_create = (PFN_vkCreateDevice)next_gipa(VK_NULL_HANDLE, "vkCreateDevice");
+    PFN_vkGetPhysicalDeviceMemoryProperties next_mem_props = NULL;
     uint64_t gtt_limit = 0;
+    uint64_t vram_limit = 0;
     float prio_cap = 1.0f;
     VkQueueGlobalPriorityKHR global_cap = VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR;
     bool have_inst_cfg = false;
@@ -417,7 +545,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateDevice(
         if (!next_create) {
             next_create = inst->create_device;
         }
+        next_mem_props = inst->get_mem_props;
         gtt_limit = inst->gtt_limit_bytes;
+        vram_limit = inst->vram_limit_bytes;
         prio_cap = inst->queue_priority_cap;
         global_cap = inst->global_priority_cap;
         have_inst_cfg = true;
@@ -426,11 +556,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateDevice(
 
     if (!have_inst_cfg) {
         gtt_limit = read_gtt_limit_bytes();
+        vram_limit = read_vram_limit_bytes();
         prio_cap = read_queue_priority_cap();
         global_cap = read_global_priority_cap();
     }
+    if (!next_mem_props) {
+        next_mem_props = (PFN_vkGetPhysicalDeviceMemoryProperties)next_gipa(VK_NULL_HANDLE, "vkGetPhysicalDeviceMemoryProperties");
+    }
     if (!next_create) {
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    VkPhysicalDeviceMemoryProperties raw_mem_props;
+    bool have_mem_props = false;
+    memset(&raw_mem_props, 0, sizeof(raw_mem_props));
+    if (next_mem_props) {
+        next_mem_props(physicalDevice, &raw_mem_props);
+        have_mem_props = (raw_mem_props.memoryTypeCount > 0);
     }
 
     // Clone queue create infos so we can safely clamp queue priorities without mutating caller memory.
@@ -498,6 +640,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_CreateDevice(
         dev->allocate_memory = (PFN_vkAllocateMemory)next_gdpa(*pDevice, "vkAllocateMemory");
         dev->free_memory = (PFN_vkFreeMemory)next_gdpa(*pDevice, "vkFreeMemory");
         dev->gtt_limit_bytes = gtt_limit;
+        dev->vram_limit_bytes = vram_limit;
+        if (have_mem_props) {
+            init_device_mem_map(dev, &raw_mem_props);
+        }
     }
     pthread_mutex_unlock(&g_lock);
 
@@ -539,6 +685,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
     uint64_t req_size = (uint64_t)pAllocateInfo->allocationSize;
     PFN_vkAllocateMemory next_alloc = NULL;
     uint64_t gtt_limit = 0;
+    uint64_t vram_limit = 0;
+    bool is_dev_local = false;
+    int32_t fallback_mt = -1;
 
     pthread_mutex_lock(&g_lock);
     device_entry_t *dev = find_device_locked(dispatch_key(device));
@@ -548,6 +697,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
     }
     next_alloc = dev->allocate_memory;
     gtt_limit = dev->gtt_limit_bytes;
+    vram_limit = dev->vram_limit_bytes;
+    if (pAllocateInfo->memoryTypeIndex < dev->mem_type_count) {
+        is_dev_local = dev->is_device_local[pAllocateInfo->memoryTypeIndex];
+        fallback_mt = dev->gtt_fallback_mt[pAllocateInfo->memoryTypeIndex];
+    }
     pthread_mutex_unlock(&g_lock);
 
     // Charge all Vulkan memory allocations, including VK_EXT_external_memory_host
@@ -565,10 +719,50 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
     }
     atomic_fetch_add_explicit(&dev->allocated_bytes, req_size, memory_order_relaxed);
 
-    VkResult res = next_alloc(device, pAllocateInfo, pAllocator, pMemory);
+    // Enforce per-pod VRAM quota on DEVICE_LOCAL allocations (which on RADV APUs
+    // use AMDGPU_GEM_DOMAIN_VRAM | GTT and can otherwise fill the 256 MiB VRAM
+    // carve-out and starve amdgpu GPU VM page tables). When a pod's VRAM quota is
+    // exhausted, transparently spill eligible buffer allocations to a matching
+    // pure-GTT memory type; otherwise reject with VK_ERROR_OUT_OF_DEVICE_MEMORY.
+    VkMemoryAllocateInfo local_ai = *pAllocateInfo;
+    const VkMemoryAllocateInfo *effective_ai = pAllocateInfo;
+    bool charged_vram = false;
+    if (vram_limit > 0 && is_dev_local && !is_host_pointer_import(pAllocateInfo)) {
+        uint64_t vram_cur = 0;
+        if (atomic_try_reserve_counter(&g_total_vram_allocated_bytes, req_size, vram_limit, &vram_cur)) {
+            atomic_fetch_add_explicit(&dev->vram_allocated_bytes, req_size, memory_order_relaxed);
+            charged_vram = true;
+        } else if (!is_dedicated_image_alloc(pAllocateInfo) && fallback_mt >= 0) {
+            local_ai.memoryTypeIndex = (uint32_t)fallback_mt;
+            effective_ai = &local_ai;
+            if (atomic_fetch_add_explicit(&dev->vram_spill_logged, 1, memory_order_relaxed) == 0) {
+                fprintf(stderr,
+                        "[amd-apu-dra-vk] VRAM quota (%llu MiB) reached; spilling DEVICE_LOCAL mt=%u -> pure-GTT mt=%d (first spill=%llu MiB)\n",
+                        (unsigned long long)(vram_limit / (1024ULL * 1024ULL)),
+                        pAllocateInfo->memoryTypeIndex,
+                        fallback_mt,
+                        (unsigned long long)(req_size / (1024ULL * 1024ULL)));
+            }
+        } else {
+            fprintf(stderr,
+                    "[amd-apu-dra-vk] VRAM quota exceeded: requested=%llu B allocated=%llu B limit=%llu B\n",
+                    (unsigned long long)req_size,
+                    (unsigned long long)vram_cur,
+                    (unsigned long long)vram_limit);
+            atomic_release_bytes(&dev->allocated_bytes, req_size);
+            atomic_release_bytes(&g_total_allocated_bytes, req_size);
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+
+    VkResult res = next_alloc(device, effective_ai, pAllocator, pMemory);
     if (res != VK_SUCCESS) {
         atomic_release_bytes(&dev->allocated_bytes, req_size);
         atomic_release_bytes(&g_total_allocated_bytes, req_size);
+        if (charged_vram) {
+            atomic_release_bytes(&dev->vram_allocated_bytes, req_size);
+            atomic_release_bytes(&g_total_vram_allocated_bytes, req_size);
+        }
         return res;
     }
 
@@ -577,6 +771,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL dra_AllocateMemory(
         size_t b = mem_bucket(*pMemory);
         node->memory = *pMemory;
         node->size = req_size;
+        node->charged_vram = charged_vram;
         pthread_mutex_lock(&dev->alloc_lock);
         node->next = dev->buckets[b];
         dev->buckets[b] = node;
@@ -606,6 +801,7 @@ static VKAPI_ATTR void VKAPI_CALL dra_FreeMemory(
     if (dev && memory != VK_NULL_HANDLE) {
         size_t b = mem_bucket(memory);
         uint64_t freed_size = 0;
+        bool freed_vram = false;
         pthread_mutex_lock(&dev->alloc_lock);
         alloc_node_t **pp = &dev->buckets[b];
         while (*pp) {
@@ -613,6 +809,7 @@ static VKAPI_ATTR void VKAPI_CALL dra_FreeMemory(
                 alloc_node_t *victim = *pp;
                 *pp = victim->next;
                 freed_size = (uint64_t)victim->size;
+                freed_vram = victim->charged_vram;
                 free(victim);
                 break;
             }
@@ -622,6 +819,10 @@ static VKAPI_ATTR void VKAPI_CALL dra_FreeMemory(
         if (freed_size > 0) {
             atomic_release_bytes(&dev->allocated_bytes, freed_size);
             atomic_release_bytes(&g_total_allocated_bytes, freed_size);
+            if (freed_vram) {
+                atomic_release_bytes(&dev->vram_allocated_bytes, freed_size);
+                atomic_release_bytes(&g_total_vram_allocated_bytes, freed_size);
+            }
         }
     }
 

@@ -22,6 +22,7 @@ static float g_observed_queue_priority = -1.0f;
 static VkQueueGlobalPriorityKHR g_observed_global_priority = VK_QUEUE_GLOBAL_PRIORITY_REALTIME_KHR;
 static uint64_t g_mock_alloc_counter = 1;
 static int g_mock_alloc_calls = 0;
+static uint32_t g_last_alloc_mem_type = 999;
 
 static VKAPI_ATTR VkResult VKAPI_CALL mock_CreateInstance(
     const VkInstanceCreateInfo *pCreateInfo,
@@ -50,6 +51,19 @@ static VKAPI_ATTR void VKAPI_CALL mock_GetPhysicalDeviceMemoryProperties(
     pMemoryProperties->memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
     pMemoryProperties->memoryHeaps[1].size = 2048ULL * 1024 * 1024;
     pMemoryProperties->memoryHeaps[1].flags = 0;
+    /* Mirror RADV APU memory types: DEVICE_LOCAL (heap 0) + WC/cached pure GTT (heap 1). */
+    pMemoryProperties->memoryTypeCount = 4;
+    pMemoryProperties->memoryTypes[0].heapIndex = 0;
+    pMemoryProperties->memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    pMemoryProperties->memoryTypes[1].heapIndex = 0;
+    pMemoryProperties->memoryTypes[1].propertyFlags =
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    pMemoryProperties->memoryTypes[2].heapIndex = 1;
+    pMemoryProperties->memoryTypes[2].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    pMemoryProperties->memoryTypes[3].heapIndex = 1;
+    pMemoryProperties->memoryTypes[3].propertyFlags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 }
 
 static VKAPI_ATTR void VKAPI_CALL mock_GetPhysicalDeviceMemoryProperties2(
@@ -105,9 +119,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL mock_AllocateMemory(
     VkDeviceMemory *pMemory
 ) {
     (void)device;
-    (void)pAllocateInfo;
     (void)pAllocator;
     g_mock_alloc_calls++;
+    g_last_alloc_mem_type = pAllocateInfo->memoryTypeIndex;
     *pMemory = (VkDeviceMemory)(uintptr_t)(g_mock_alloc_counter++);
     return VK_SUCCESS;
 }
@@ -143,6 +157,7 @@ static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL mock_gipa(VkInstance instance, c
 int main(int argc, char **argv) {
     const char *lib_path = (argc > 1) ? argv[1] : "./libvk_amd_apu_dra.so";
     setenv("AMD_APU_DRA_GTT_LIMIT_BYTES", "134217728", 1); /* 128 MiB */
+    setenv("AMD_APU_DRA_VRAM_LIMIT_BYTES", "16777216", 1); /* 16 MiB */
     setenv("AMD_APU_DRA_QUEUE_PRIORITY", "low", 1);
 
     void *handle = dlopen(lib_path, RTLD_NOW);
@@ -245,9 +260,12 @@ int main(int argc, char **argv) {
         .memoryTypeIndex = 0,
     };
     VkDeviceMemory m1 = VK_NULL_HANDLE, m2 = VK_NULL_HANDLE, m3 = VK_NULL_HANDLE;
+    /* 64 MiB DEVICE_LOCAL exceeds 16 MiB VRAM quota -> must spill to pure-GTT mt=2 (WC GTT) */
     assert(alloc_mem(dev, &mai, NULL, &m1) == VK_SUCCESS);
+    assert(g_last_alloc_mem_type == 2);
     assert(alloc_mem(dev, &mai, NULL, &m2) == VK_SUCCESS);
-    /* Third 64 MiB allocation exceeds 128 MiB cap and must NOT reach downstream ICD */
+    assert(g_last_alloc_mem_type == 2);
+    /* Third 64 MiB allocation exceeds 128 MiB GTT cap and must NOT reach downstream ICD */
     int calls_before = g_mock_alloc_calls;
     assert(alloc_mem(dev, &mai, NULL, &m3) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     assert(g_mock_alloc_calls == calls_before);
@@ -273,12 +291,49 @@ int main(int argc, char **argv) {
     /* Freeing m1 frees 64 MiB, allowing host-pointer import within quota and releasing on free */
     free_mem(dev, m1, NULL);
     assert(alloc_mem(dev, &mai_host, NULL, &mh) == VK_SUCCESS);
+    assert(g_last_alloc_mem_type == 0);
     assert(alloc_mem(dev, &mai, NULL, &m3) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
     free_mem(dev, mh, NULL);
     assert(alloc_mem(dev, &mai, NULL, &m3) == VK_SUCCESS);
+    assert(g_last_alloc_mem_type == 2);
 
     free_mem(dev, m2, NULL);
     free_mem(dev, m3, NULL);
+
+    /* 5. Small DEVICE_LOCAL allocations within 16 MiB VRAM quota stay on mt=0; dedicated images beyond 16 MiB fail */
+    VkMemoryAllocateInfo mai_small = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = 12ULL * 1024 * 1024,
+        .memoryTypeIndex = 0,
+    };
+    VkDeviceMemory vs1 = VK_NULL_HANDLE, vs2 = VK_NULL_HANDLE, vs_img = VK_NULL_HANDLE;
+    assert(alloc_mem(dev, &mai_small, NULL, &vs1) == VK_SUCCESS);
+    assert(g_last_alloc_mem_type == 0);
+    /* Second 12 MiB buffer overflows 16 MiB VRAM -> spills to pure-GTT mt=2 */
+    assert(alloc_mem(dev, &mai_small, NULL, &vs2) == VK_SUCCESS);
+    assert(g_last_alloc_mem_type == 2);
+    /* Dedicated VkImage exceeding remaining 4 MiB VRAM cannot spill -> rejected with OOM */
+    VkMemoryDedicatedAllocateInfo ded_img = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .pNext = NULL,
+        .image = (VkImage)(uintptr_t)0xdeadbeef,
+        .buffer = VK_NULL_HANDLE,
+    };
+    VkMemoryAllocateInfo mai_img = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &ded_img,
+        .allocationSize = 8ULL * 1024 * 1024,
+        .memoryTypeIndex = 0,
+    };
+    calls_before = g_mock_alloc_calls;
+    assert(alloc_mem(dev, &mai_img, NULL, &vs_img) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    assert(g_mock_alloc_calls == calls_before);
+    /* Freeing vs1 releases 12 MiB VRAM so the 8 MiB dedicated image now succeeds on mt=0 */
+    free_mem(dev, vs1, NULL);
+    assert(alloc_mem(dev, &mai_img, NULL, &vs_img) == VK_SUCCESS);
+    assert(g_last_alloc_mem_type == 0);
+    free_mem(dev, vs2, NULL);
+    free_mem(dev, vs_img, NULL);
 
     PFN_vkDestroyDevice destroy_dev = (PFN_vkDestroyDevice)neg.pfnGetDeviceProcAddr(dev, "vkDestroyDevice");
     PFN_vkDestroyInstance destroy_inst = (PFN_vkDestroyInstance)neg.pfnGetInstanceProcAddr(inst, "vkDestroyInstance");
